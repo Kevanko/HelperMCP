@@ -2124,7 +2124,7 @@ function Ensure-For($text) {
     }
 }
 
-function Do-Run($a) {
+function Start-Run($a) {
     Ensure-For $a.command
     $secs = if ($a.timeout_s) { [int]$a.timeout_s } else { 60 }
     $psi = New-Object Diagnostics.ProcessStartInfo
@@ -2156,16 +2156,68 @@ function Do-Run($a) {
     $psi.EnvironmentVariables['PYTHONUTF8'] = '1'; $psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'   # Python tools crash on non-ASCII output otherwise
     if ($a.cwd) { $psi.WorkingDirectory = $a.cwd }
     $p = [Diagnostics.Process]::Start($psi)
-    if ($a.stdin) { $p.StandardInput.Write([string]$a.stdin) }
-    $p.StandardInput.Close()
-    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-    $deadline = [DateTime]::UtcNow.AddSeconds($secs)
-    while (-not $p.WaitForExit(400)) {
-        if ([DateTime]::UtcNow -gt $deadline) { Stop-Tree $p; return @{ text = "[timeout after ${secs}s]" } }
-        Pump-Light
+    try {
+        $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+        $inputWrite = if ($a.stdin) { $p.StandardInput.WriteAsync([string]$a.stdin) } else { $p.StandardInput.Close() }
+        return @{ Process = $p; Output = $o; ErrorOutput = $e; InputWrite = $inputWrite; Deadline = [DateTime]::UtcNow.AddSeconds($secs); Seconds = $secs }
+    } catch {
+        Stop-Tree $p
+        $p.Dispose()
+        throw
     }
-    [void]$p.WaitForExit()
-    @{ text = Clip ("[exit $($p.ExitCode)]`n" + $o.Result + (Plain-Err $e.Result)) }
+}
+function Read-RunResult($work) {
+    $p = $work.Process
+    if ($work.InputWrite -and $work.InputWrite.IsCompleted) {
+        $work.InputWrite = $null
+        try { $p.StandardInput.Close() } catch { }
+    }
+    if ($p.HasExited -and $work.Output.IsCompleted -and $work.ErrorOutput.IsCompleted) {
+        return @{ text = Clip ("[exit $($p.ExitCode)]`n" + $work.Output.Result + (Plain-Err $work.ErrorOutput.Result)) }
+    }
+    if ([DateTime]::UtcNow -ge $work.Deadline) {
+        if (-not $p.HasExited) { Stop-Tree $p }
+        return @{ text = "[timeout after $($work.Seconds)s]" }
+    }
+}
+function Do-Run($a) {
+    $work = Start-Run $a
+    try {
+        while ($true) {
+            $result = Read-RunResult $work
+            if ($result) { return $result }
+            Pump-Light
+            Start-Sleep -Milliseconds 120
+        }
+    } finally {
+        if (-not $work.Process.HasExited) { Stop-Tree $work.Process }
+        $work.Process.Dispose()
+    }
+}
+function Stop-ParallelRuns {
+    foreach ($work in $script:ParallelRuns.Values) {
+        if ($work.Result) { continue }
+        try { if (-not $work.Process.HasExited) { Stop-Tree $work.Process } } finally { $work.Process.Dispose() }
+    }
+    $script:ParallelRuns.Clear()
+}
+function Complete-ParallelRuns {
+    foreach ($id in @($script:ParallelRuns.Keys)) {
+        $work = $script:ParallelRuns[$id]
+        if (-not $work.Result) {
+            $result = @{ id = $id; ok = $true }
+            try { $result.data = Read-RunResult $work }
+            catch { $result.ok = $false; $result.error = $_.Exception.Message }
+            if ($result.ok -and -not $result.data) { continue }
+            if (-not $work.Process.HasExited) { Stop-Tree $work.Process }
+            $work.Process.Dispose()
+            $work.Result = $result
+        }
+        try {
+            [void](Api '/a/result' $work.Result $script:Token 2)
+            $script:ParallelRuns.Remove($id)
+        } catch { break }
+    }
 }
 function Plain-Err($t) {   # powershell.exe sends errors as CLIXML when its output is redirected: turn that back into plain lines (and fewer tokens)
     if ($t -notmatch '^#< CLIXML') { return $t }
@@ -3664,6 +3716,7 @@ function Cleanup-Children {
 # screenshots never freeze behind a 5-minute install or render. Heavy ones wait their turn.
 $LightTools = 'screenshot', 'watch', 'sysinfo', 'list_dir', 'read_file', 'mcp_tools', 'tree', 'stream'
 $script:Deferred = New-Object System.Collections.ArrayList
+$script:ParallelRuns = @{}
 $script:Token = $null; $script:Mode = 'auto'; $script:Code = $null; $script:LastPump = [DateTime]::MinValue
 
 # ---- the friend's console: a pinned header with the session code (copied to the clipboard), Esc ends the session at any moment, a soft chime and a flashing window
@@ -4067,6 +4120,7 @@ function Read-ConsoleMenu {
             return
         }
         $script:AccessApproved = $false
+        Stop-ParallelRuns
         Stop-RealtimeInput
         [F__BUILD__.Live]::Stop()
         $script:Deferred.Clear()
@@ -4450,6 +4504,12 @@ function Process-Command($cmd) {
         if (-not $manualInput -and $script:CursorOn -and $cmd.PSObject.Properties['cursor_artwork']) {
             Overlay-Send ('pointer64 ' + [string]$cmd.cursor_artwork)
         }
+        if ($name -eq 'run' -and $a.parallel -eq $true) {
+            if ($script:ParallelRuns.Count -ge 4) { throw 'Four parallel commands are already running. Wait for a result before submitting more.' }
+            $script:ParallelRuns[$cmd.id] = Start-Run $a
+            Overlay-Send 'idle'
+            return
+        }
         if (-not $manualInput) { Resume-State $name $a }
         $fn = @{ screenshot = 'Do-Screenshot'; click = 'Do-Click'; move = 'Do-Move'; drag = 'Do-Drag'; scroll = 'Do-Scroll'; type_text = 'Do-TypeText'; press_key = 'Do-PressKey'
             run = 'Do-Run'; read_file = 'Do-ReadFile'; write_file = 'Do-WriteFile'; list_dir = 'Do-ListDir'; sysinfo = 'Do-SysInfo'
@@ -4473,13 +4533,16 @@ function Process-Command($cmd) {
 # Called from the wait loops of long operations: take a look at the relay without blocking, serve light requests right away.
 function Pump-Light {
     Check-Esc
+    Complete-ParallelRuns
     if (-not $script:Token -or ([DateTime]::UtcNow - $script:LastPump).TotalMilliseconds -lt 400) { return }
     $script:LastPump = [DateTime]::UtcNow
     try { $r = Api '/a/poll?w=0' $null $script:Token 10 } catch { return }
     if ($r.StatusCode -ne 200 -or -not $r.Content) { return }
     $cmd = $r.Content | ConvertFrom-Json
     if ($cmd.tool -eq 'bye') { [void]$script:Deferred.Add($cmd); return }
-    if ($LightTools -contains $cmd.tool) { Process-Command $cmd } else { [void]$script:Deferred.Add($cmd) }
+    if ($LightTools -contains $cmd.tool -or ($cmd.tool -eq 'run' -and $cmd.args.parallel -eq $true -and $script:Mode -ne 'confirm')) {
+        Process-Command $cmd
+    } else { [void]$script:Deferred.Add($cmd) }
 }
 
 # Tell the overlay about connection state and effects (click ripple, drag, scroll ...). Never throws.
@@ -4499,6 +4562,7 @@ function Register-Agent($mode, $resume, $resumeToken, $note, [switch]$LocalAppro
     $body = @{ os = $os; host = $env:COMPUTERNAME; user = $env:USERNAME; mode = $mode; persist = $script:Persist; note = [string]$note; device_id = (Get-DeviceId); viewer_pointer = 1; viewer_keyboard = 1; viewer_realtime = 1; access_request = 1; cursor_artwork = 1 }
     if ($resumeToken) { $body.resume_token = $resumeToken }   # proof that it is the same PC: the server then keeps everything it has
     $body.launch_preferences = $script:Preferences
+    $body.parallel_run = 1
     if ($resume) { $body.resume = $resume }   # the server may have forgotten us (restart, long outage): ask for the same code back
     if ($LocalApproval) { $body.local_approval = $true }
     (Api '/a/register' $body $null 20).Content | ConvertFrom-Json
@@ -4606,12 +4670,13 @@ function Start-Helper {
             if ($script:EndRequested -or $script:DetachGo) { return }
             if ($script:Detached -and [B__BUILD__.Tray]::End) { $script:FinalEnd = $true; return }
             if (Open-HelperConsole) { return }
+            Complete-ParallelRuns
             if($script:Mode -ne 'confirm'){Start-RealtimeInput}
             if ([K__BUILD__.Keys]::Esc) { Write-Host ('  ' + (T 'сеанс завершён (Esc)' 'session ended (Esc)')) -ForegroundColor Yellow; return }
             if ($script:Deferred.Count) { $cmd = $script:Deferred[0]; $script:Deferred.RemoveAt(0) }
             else {
                 $failed = $false; $resp = $null
-                try { $resp = Api '/a/poll' $null $script:Token 22 }   # the relay answers within 15 s; anything longer is a dead connection
+                try { $pollPath = if ($script:ParallelRuns.Count) { '/a/poll?short=1' } else { '/a/poll' }; $resp = Api $pollPath $null $script:Token 22 }
                 catch {
                     if ([K__BUILD__.Keys]::Esc) { $script:EndRequested = $true; Write-Host ('  ' + (T 'сеанс завершён (Esc)' 'session ended (Esc)')) -ForegroundColor Yellow; return }
                     $sc = 0; try { $sc = [int]$_.Exception.Response.StatusCode } catch { }
@@ -4620,6 +4685,7 @@ function Start-Helper {
                         try {
                             $r = Register-Agent $script:Mode $code $script:Token 'relay lost its state'
                             $script:AccessApproved = $false
+                            Stop-ParallelRuns
                             Stop-RealtimeInput
                             $script:Deferred.Clear()
                             $script:Token = $r.token; $code = $script:Code = $r.code; [K__BUILD__.Keys]::Token = $script:Token; [F__BUILD__.Route]::Token = $script:Token
@@ -4653,6 +4719,7 @@ function Start-Helper {
         }
     } finally {
         if ($script:KeysOn) { [K__BUILD__.Keys]::Stop() }
+        Stop-ParallelRuns
         Stop-RealtimeInput
         if ($script:PointerProc) { try { $script:PointerProc.StandardInput.Close() } catch { }; $script:PointerProc.Dispose() }
         Cleanup-Children

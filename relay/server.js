@@ -372,6 +372,9 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
   }
   if (s.ending && tool !== 'bye') return Promise.reject(new Error('The session is ending.'));
   if (!hasAccess(s) && !standbyTools.has(tool)) return Promise.reject(new Error('ACCESS_REQUIRED: request access and wait for the user to approve it on the device.'));
+  if (tool === 'run' && args.parallel === true && s.info?.parallel_run !== 1) {
+    return Promise.reject(new Error('Parallel runs require the current Windows agent. This command was not started.'));
+  }
   if (exclusiveControl(s) && !opts.human && tool !== 'bye' && !desktopObservations.has(tool)) {
     return Promise.reject(new Error('TAKEOVER: the operator is fixing something by hand in the live viewer right now. Do not act on this device: wait_online returns when they hand control back; then take a screenshot and continue from the new state.'));
   }
@@ -395,8 +398,10 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
   const id = crypto.randomUUID(), t0 = Date.now();
   const pr = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      const dispatched = s.pending.get(id)?.dispatched;
       s.pending.delete(id); s.queue = s.queue.filter((q) => q.id !== id);   // a caller that gave up must not have its command run later
-      reject(new Error(stuckText(s, timeoutMs, tool)));
+      const detail = tool === 'run' ? (dispatched ? ' The command was delivered; check its effects before retrying.' : ' The command expired in the relay queue without being delivered.') : '';
+      reject(new Error(stuckText(s, timeoutMs, tool) + detail));
     }, timeoutMs);
     s.pending.set(id, { resolve, reject, timer, t0: Date.now() - (args.view ? FAKE_LATENCY_MS : 0), tool, argStr, view: !!args.view, viewerOwner: opts.viewerOwner, automatedDesktop: !opts.human && desktopInputTools.has(tool) });
     if (opts.release) s.queue.unshift({ id, tool, args }); else s.queue.push({ id, tool, args });
@@ -440,6 +445,7 @@ function flush(s) {
     clearTimeout(s.waitTimer);
     const [cmd] = s.queue.splice(index, 1);
     const pending = s.pending.get(cmd.id);
+    if (pending) pending.dispatched = true;
     if (pending?.automatedDesktop) {
       s.automatedDesktop = cmd.id;
       if (s.userInputRevision !== s.automatedInputRevision) {
@@ -736,7 +742,8 @@ const tools = [
   { name: 'run', agent: true, description: 'Run a shell command (PowerShell on Windows, bash on Linux) and wait for it. Returns exit code and combined output. Portable node/uv fetched by this bridge are on PATH. For GUI apps or anything long-lived use start_process instead. With args the program is started directly, without a shell: every argument arrives exactly as given (no quoting problems, use it for JSON, paths with spaces, quotes, $ & | %).',
     props: { command: str('Command line, or with args: the program (name or full path)'), args: { type: 'array', items: { type: 'string' }, description: 'arguments, passed as they are (no shell)' },
       shell: { type: 'string', enum: ['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'python'], description: 'what runs command (default PowerShell on Windows, bash on Linux); the text is never re-quoted' },
-      stdin: str('text sent to the program input'), timeout_s: { type: 'integer', minimum: 1, maximum: 3600, description: 'default 60' }, cwd: str('working directory') }, required: ['command'],
+      stdin: str('text sent to the program input'), timeout_s: { type: 'integer', minimum: 1, maximum: 3600, description: 'default 60' }, cwd: str('working directory'),
+      parallel: { type: 'boolean', description: 'Windows only. Run an independent background command while other commands run. Up to four. Leave off when commands depend on one another or modify the same resources.' } }, required: ['command'],
     ms: (a) => ((a.timeout_s || 60) + 10) * 1000 },
   { name: 'start_process', agent: true, description: 'Start a program detached and return immediately; it keeps running (use this for GUI apps such as Blender, Unity, Substance, or servers). Returns pid, whether it is still running, and the first output.',
     props: { command: str('Executable name or full path'), args: { type: 'array', items: { type: 'string' } }, cwd: str('working directory'), env: { type: 'object', additionalProperties: { type: 'string' } }, wait_s: { type: 'number', description: 'seconds to watch for an immediate crash, default 2' } }, required: ['command'] },
@@ -847,9 +854,9 @@ const tools = [
       return { text: fs.readFileSync(path.join(RECIPES_DIR, a.name + '.md'), 'utf8') };
     } },
   { name: 'wait_job', always: true, local: true,
-    description: 'Long operations return "still running (job X)" after about 45 s so the call does not time out. Call this with that job id to wait for the result; the work keeps going on the remote PC meanwhile.',
+    description: 'Wait for an existing job result. wait_s only limits this wait, capped at 55 seconds. It does not change the original command timeout. If still running, wait on the same job again.',
     props: { job: str('Job id from the "still running" message'), wait_s: { type: 'integer', minimum: 1, maximum: 55, description: 'default 40' } }, required: ['job'],
-    run: async (a) => waitJob(a.job, (a.wait_s || 40) * 1000) },
+    run: async (a) => waitJob(a.job, Math.min(55, Math.max(1, Number(a.wait_s ?? a.timeout_s) || 40)) * 1000) },
   { name: 'mcp_stop', agent: true, description: 'Stop an MCP server started with mcp_start.', props: { name: str('Name') }, required: ['name'] },
   { name: 'request_access', session: true, props: {},
     description: 'Ask the local device user for permission to start remote help. A refusal means stop. Required before accessing a Windows device marked access: required.',
@@ -1716,6 +1723,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         old.info.viewer_pointer = info.viewer_pointer === 1 ? 1 : 0;
         old.info.viewer_keyboard = info.viewer_keyboard === 1 ? 1 : 0;
         old.info.cursor_artwork = info.cursor_artwork === 1;
+        old.info.parallel_run = info.parallel_run === 1 ? 1 : 0;
         old.info.launch_preferences = launchPreferences(info.launch_preferences);
         old.info.access_request = old.info.access_request || info.access_request === 1;
         old.fastInput?.end();old.info.viewer_realtime=info.viewer_realtime===1?1:0;
@@ -1745,6 +1753,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       });
       endedDevices.delete(code);
       s.info.launch_preferences = launchPreferences(info.launch_preferences);
+      s.info.parallel_run = info.parallel_run === 1 ? 1 : 0;
       sessions.set(code, s); save();
       if (accessGranted) evPush(s, { t: Date.now(), type: 'access_granted', data: { source: 'local_mode_selection' } });
       console.log(`+ ${code} ${s.info.user}@${s.info.host} (${s.info.os}) ${s.mode} from ${ip}`);
@@ -1814,7 +1823,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         if (s.waiting) { clearTimeout(s.waitTimer); json(s.waiting, 204, {}); } // superseded poll: its timer must go too, or it fires on a finished response and takes the relay down
         s.waiting = res;
         s.waitingLight = url.searchParams.get('w') === '0';
-        s.waitTimer = setTimeout(() => { if (s.waiting === res) s.waiting = null; if (!res.headersSent) { res.writeHead(204); res.end(); } }, POLL_MS);
+        s.waitTimer = setTimeout(() => { if (s.waiting === res) s.waiting = null; if (!res.headersSent) { res.writeHead(204); res.end(); } }, s.info.parallel_run === 1 && url.searchParams.get('short') === '1' ? 750 : POLL_MS);
         res.on('close', () => { if (s.waiting === res) { s.waiting = null; clearTimeout(s.waitTimer); } });
         return flush(s);
       }

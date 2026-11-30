@@ -122,6 +122,24 @@ const waited = txt(await raw('wait_job', { job: jobId, wait_s: 25 }));
 assert.match(waited, /done/); console.log('long call survives idle limit + wait_job ok');
 await assert.rejects(raw('wait_job', { job: jobId }).then((r) => { if (r.isError) throw new Error(txt(r)); }), /Unknown or already delivered/);
 
+// Independent Windows commands must make progress concurrently on one device.
+if (useps) {
+  const first = raw('run', { session: code, parallel: true, timeout_s: 22,
+    command: `Set-Content -LiteralPath '.helper-parallel-first' -Value started; $until=(Get-Date).AddSeconds(14); while (!(Test-Path -LiteralPath '.helper-parallel-ready')) { if ((Get-Date) -ge $until) { throw 'parallel command never ran' }; Start-Sleep -Milliseconds 100 }; 'first complete'`,
+    cwd: tmp });
+  const second = await raw('run', { session: code, parallel: true, timeout_s: 10,
+    command: `$until=(Get-Date).AddSeconds(7); while (!(Test-Path -LiteralPath '.helper-parallel-first')) { if ((Get-Date) -ge $until) { throw 'first command never started' }; Start-Sleep -Milliseconds 100 }; Set-Content -LiteralPath '.helper-parallel-ready' -Value ready; 'second complete'`, cwd: tmp });
+  const finish = async (reply) => {
+    const pending = /job (\w+)/.exec(txt(reply));
+    const result = pending ? await raw('wait_job', { job: pending[1], wait_s: 22 }) : reply;
+    assert.ok(!result.isError, txt(result));
+    return txt(result);
+  };
+  assert.match(await finish(second), /\[exit 0\][\s\S]*second complete/);
+  assert.match(await finish(await first), /\[exit 0\][\s\S]*first complete/);
+  console.log('Windows parallel commands on one device deliver independent successful results PASS');
+}
+
 // images come back as images (renders, saved screenshots)
 const png = path.join(tmp, 'pixel.png');
 fs.writeFileSync(png, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));

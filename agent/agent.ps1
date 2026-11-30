@@ -1315,7 +1315,7 @@ namespace K__BUILD__ {
     }
     public static string Top(string title) { int w = W() - 2; string t = " " + title + " "; int l = (w - t.Length) / 2; return C("33", "\u250C" + new string('\u2500', l) + t + new string('\u2500', Math.Max(0, w - l - t.Length)) + "\u2510"); }
     public static string Bottom() { return C("33", "\u2514" + new string('\u2500', W() - 2) + "\u2518"); }
-    static void Status(string text, bool ok) { if (!VT) return; try { Console.Write("\u001b7\u001b[5;1H\u001b[2K" + Row(text, ok ? "1;32" : "1;38;5;208") + "\u001b8"); } catch { } }
+    public static void Status(string text, bool ok) { if (!VT || MenuOpen || String.IsNullOrEmpty(text)) return; try { Console.Write("\u001b7\u001b[5;1H\u001b[2K" + Row(text, ok ? "1;32" : "1;38;5;208") + "\u001b8"); } catch { } }
     public static void Post(string path, string json) {
       try { var rq = (HttpWebRequest)WebRequest.Create(Relay + path); rq.Method = "POST"; rq.Headers["Authorization"] = "Bearer " + Token; rq.ContentType = "application/json"; rq.Timeout = 3000;
         var b = System.Text.Encoding.UTF8.GetBytes(json); rq.ContentLength = b.Length; using (var st = rq.GetRequestStream()) st.Write(b, 0, b.Length); rq.GetResponse().Close(); } catch { }
@@ -1402,7 +1402,7 @@ namespace K__BUILD__ {
           OpenMenu = true;
           return;
         }
-      } finally { MenuOpen = false; }
+      } finally { MenuOpen = false; Status(StRestore, StRestoreOk); }
       if (choice == 12) { Final = true; Esc = true; Post("/a/bye", "{\"final\":true}"); Say(ConfirmEnd); }
       else if (choice > 0) { MenuAction = choice; Post("/a/wake", "{}"); }
     }
@@ -2027,10 +2027,10 @@ function Do-Look($a) {   # the AI's colour (once per session, the relay keeps it
     Set-ConsoleMenu
     @{ text = $(if ($out) { $out -join ', ' } else { 'nothing to change' }) }
 }
-function Do-Hold($a) { $script:Phase = 'hold'; Overlay-Send 'state hold'; Write-Orange ('  || ' + (T 'Помощник на паузе и вернётся' 'The helper is on hold and will be back')); Show-Status; @{ text = 'ok' } }
+function Do-Hold($a) { $script:Phase = 'hold'; Overlay-Send 'state hold'; Write-Orange ('  || ' + (T 'Агент на паузе' 'Agent on hold')); Show-Status; @{ text = 'ok' } }
 function Do-TaskDone($a) {
     $script:Phase = 'done'; Overlay-Send 'state done'
-    Write-Host ('  ' + [char]0x2714 + ' ' + (T 'Помощник закончил работу' 'The helper finished the work')) -ForegroundColor Green; Show-Status; @{ text = 'ok' }
+    Write-Host ('  ' + [char]0x2714 + ' ' + (T 'Задача завершена' 'Task complete')) -ForegroundColor Green; Show-Status; @{ text = 'ok' }
 }
 function Do-SetMode($a) {   # admin panel only (never offered to the AI): switch confirm / auto / unattended on a live session
     $m = Norm-Mode $a.mode; if (-not $m) { throw "unknown mode '$($a.mode)'" }
@@ -2042,7 +2042,7 @@ function Do-SetMode($a) {   # admin panel only (never offered to the AI): switch
         $message = if ($m -eq 'unattended') {
             T 'Разрешить постоянный доступ без запроса при подключении, в том числе после входа в Windows?' 'Allow unattended access without a prompt, including after signing in to Windows?'
         } else {
-            T 'Разрешить помощнику выполнять действия без отдельного подтверждения каждого действия?' 'Allow the helper to perform actions without asking for each action?'
+            T 'Разрешить агенту выполнять действия без отдельных подтверждений?' 'Allow the agent to act without asking for each action?'
         }
         $seconds = if ($deadline) { [int][Math]::Min(35, [Math]::Floor(($deadline - $now) / 1000)) } else { 35 }
         if (-not (Confirm-LocalAccess $message $seconds)) { throw 'The user declined the requested access mode or it expired.' }
@@ -2095,7 +2095,7 @@ function Confirm-LocalAccess($message, [int]$seconds) {
 function Do-RequestAccess($a) {
     if ([string]$a.request -notmatch '^[0-9a-f-]{36}$' -or -not $a.deadline_ms) { return @{ approved = $false } }
     $left = [Math]::Floor(([long]$a.deadline_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)
-    $message = T 'Оператор Helper запрашивает доступ к экрану и управлению. Разрешайте только если ждёте помощи.' 'A Helper operator is requesting screen access and control. Allow only if you are expecting assistance.'
+    $message = T 'Оператор запрашивает доступ к экрану и управлению. Разрешайте доступ, только если ожидаете этот запрос.' 'An operator is requesting screen access and control. Allow only if you expect this request.'
     $script:AccessWaiting = $true
     Show-Status
     Write-Orange (T 'Запрос доступа: ответьте в окне подтверждения.' 'Access request: respond in the confirmation window.')
@@ -3644,8 +3644,8 @@ function Start-Overlay {
         $psi.Arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $file + '"'
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true
         $psi.EnvironmentVariables['HM_RELAY'] = $RELAY; $psi.EnvironmentVariables['HM_LABEL'] = (T 'Удалённое управление' 'Remote control'); $psi.EnvironmentVariables['HM_PPID'] = [string]$PID
-        $psi.EnvironmentVariables['HM_LOST'] = (T 'Связь потеряна, переподключение…' 'Connection lost, reconnecting…'); $psi.EnvironmentVariables['HM_WAIT'] = (T 'Ожидание помощника…' 'Waiting for the helper…'); $psi.EnvironmentVariables['HM_PAUSED'] = (T 'Пауза' 'Paused')
-        $psi.EnvironmentVariables['HM_HOLD'] = (T 'Помощник на паузе, вернётся' 'The helper is on hold, back soon'); $psi.EnvironmentVariables['HM_DONE'] = (T 'Готово: помощник закончил' 'Done: the helper has finished'); $psi.EnvironmentVariables['HM_AWAY'] = (T 'Помощник давно ничего не делает' 'The helper has been quiet for a while')
+        $psi.EnvironmentVariables['HM_LOST'] = (T 'Связь потеряна, переподключение…' 'Connection lost, reconnecting…'); $psi.EnvironmentVariables['HM_WAIT'] = (T 'Сеанс готов' 'Session ready'); $psi.EnvironmentVariables['HM_PAUSED'] = (T 'Пауза' 'Paused')
+        $psi.EnvironmentVariables['HM_HOLD'] = (T 'Агент на паузе' 'Agent on hold'); $psi.EnvironmentVariables['HM_DONE'] = (T 'Задача завершена' 'Task complete'); $psi.EnvironmentVariables['HM_AWAY'] = (T 'Агент на связи · без действий' 'Agent online · idle')
         $script:OverlayProc = [Diagnostics.Process]::Start($psi)
         $script:OverlayIn = $script:OverlayProc.StandardInput; $script:OverlayIn.AutoFlush = $true
         $script:OverlayIn.WriteLine('')   # a UTF-8 parent writes a BOM first: it would spoil the first command
@@ -4026,14 +4026,14 @@ function Set-ConsoleMenu {
     [K__BUILD__.Keys]::MenuLabels = @((T 'Статус подключения' 'Connection status'), (T 'Открыть журнал' 'Open recent log'), $startup, $quiet) + $items + @((T 'Отозвать доступ' 'Revoke access'), (T 'Свернуть Helper в трей' 'Keep Helper in the notification area'), (T 'Завершить сеанс' 'End session'), (T 'Скопировать код сеанса' 'Copy session code'), $launch)
     [K__BUILD__.Keys]::MenuDescriptions = @(
         (T 'Показать код, режим доступа и состояние связи.' 'Show the code, access mode and connection status.'),
-        (T 'Скопировать код для оператора поддержки.' 'Copy the code for your support operator.'),
+        (T 'Скопировать код сеанса для оператора.' 'Copy the session code for the operator.'),
         (T 'Автозапуск, тихий режим, звук и оформление.' 'Autostart, quiet mode, sound and appearance.'),
         (T 'Показать недавние события Helper.' 'Show recent Helper events.'),
         (T 'Закрыть окно и оставить Helper со значком в трее.' 'Close this window and keep Helper available from its tray icon.'),
         $(if ($script:Mode -eq 'unattended') { T 'При постоянном доступе выберите «Завершить сеанс».' 'To stop unattended access, choose End session.' } else { T 'Остановить управление до нового запроса.' 'Stop remote control until a new request is approved.' }),
         (T 'Отключить оператора и завершить текущий сеанс.' 'Disconnect the operator and end this session.')
     )
-    [K__BUILD__.Keys]::MenuTitle = 'HelperMCP   /   ' + (T 'Сеанс поддержки' 'Support session')
+    [K__BUILD__.Keys]::MenuTitle = 'HelperMCP   /   ' + (T 'Сеанс агента' 'Agent session')
     [K__BUILD__.Keys]::MenuSettings = T 'Настройки' 'Settings'
     [K__BUILD__.Keys]::MenuBack = T 'Вернуться' 'Go back'
     [K__BUILD__.Keys]::MenuEndTitle = T 'Завершить сеанс? Код перестанет работать.' 'End this session? The code will stop working.'
@@ -4178,13 +4178,13 @@ function Status-Text {
     }
     $st = if ($script:Net -eq 'lost') { 'lost' } elseif ([K__BUILD__.Keys]::Paused) { 'paused' } elseif ($script:OperatorSeen) { $script:Phase } else { 'wait' }
     switch ($st) {
-        'hold' { @('wait', ('|| ' + (T 'Помощник на паузе и вернётся' 'The helper is on hold and will be back'))) }
-        'done' { @('ok', ([char]0x2714 + ' ' + (T 'Помощник закончил работу' 'The helper finished the work'))) }
-        'away' { @('wait', ([char]0x25CC + ' ' + (T 'Помощник давно ничего не делает' 'The helper has been quiet for a while'))) }
-        'paused' { @('wait', ("||" + ' ' + (T 'Пауза: помощник ждёт. Esc — меню' 'Paused: the helper is waiting. Esc = menu'))) }
-        'ok' { @('ok', ([char]0x25CF + ' ' + (T 'Помощник подключён' 'Helper connected'))) }
+        'hold' { @('wait', ('|| ' + (T 'Агент на паузе' 'Agent on hold'))) }
+        'done' { @('ok', ([char]0x2714 + ' ' + (T 'Задача завершена' 'Task complete'))) }
+        'away' { @('ok', ([char]0x25CF + ' ' + (T 'Агент на связи · без действий' 'Agent online · idle'))) }
+        'paused' { @('wait', ('|| ' + (T 'Сеанс на паузе' 'Session paused'))) }
+        'ok' { @('ok', ([char]0x25CF + ' ' + (T 'Агент активен' 'Agent active'))) }
         'lost' { @('lost', ([char]0x25CC + ' ' + (T 'Связь потеряна, переподключение…' 'Connection lost, reconnecting…'))) }
-        default { @('wait', ([char]0x25CC + ' ' + (T 'Ожидание помощника… он подключается по коду' 'Waiting for the helper to connect with the code…'))) }
+        default { @('ok', ([char]0x25CF + ' ' + (T 'Агент на связи · сеанс открыт' 'Agent online · session open'))) }
     }
 }
 function Show-Status {
@@ -4195,8 +4195,14 @@ function Show-Status {
         default { T 'Согласие на действия' 'Consent per action' }
     }
     [K__BUILD__.Keys]::MenuStatus = "  $($script:Code) | $mode | $($status[1])"
-    try { [K__BUILD__.Keys]::OpSeen = $script:OperatorSeen; if (-not [K__BUILD__.Keys]::Paused) { $xx = Status-Text; [K__BUILD__.Keys]::StRestore = $xx[1]; [K__BUILD__.Keys]::StRestoreOk = ($xx[0] -eq 'ok') } } catch { }
-
+    $k = [K__BUILD__.Keys]
+    $k::OpSeen = $script:OperatorSeen
+    if (-not $k::Paused) { $k::StRestore = $status[1]; $k::StRestoreOk = ($status[0] -eq 'ok') }
+    if ($script:HdrDrawn -and $status[1] -ne $script:HeaderStatus) {
+        if ($script:VT) { $k::Status($status[1], ($status[0] -eq 'ok')) }
+        elseif (-not $k::MenuOpen) { Write-Host $status[1] -ForegroundColor $(if ($status[0] -eq 'ok') { 'Green' } else { 'DarkYellow' }) }
+        $script:HeaderStatus = $status[1]
+    }
 }
 function Draw-Header($code, $copied) {
     if ($script:Detached -or [K__BUILD__.Keys]::MenuOpen) { return }
@@ -4208,12 +4214,14 @@ function Draw-Header($code, $copied) {
     $lines = @(
         $k::Top('HelperMCP'),
         $k::CodeRow((T 'Код сеанса' 'Session code'), $code, $(if ($copied) { '✓ ' + (T 'скопирован' 'copied') } else { '' })),
-        $k::Row((T 'Передайте код оператору поддержки.' 'Share the code with your support operator.'), '36'),
+        $k::Row((T 'Передайте код сеанса оператору.' 'Share the session code with the operator.'), '36'),
         $k::Row(((T 'Режим' 'Mode') + ' · ' + $script:Mode + '   |   ' + $relayHost), '2;36'),
         $k::Row($x[1], $(if ($x[0] -eq 'ok') { '1;32' } else { '1;38;5;208' })),
         $k::Row((T 'Ctrl+P / Esc · Открыть меню' 'Ctrl+P / Esc · Open menu'), '36'),
         $k::Bottom())
     foreach ($l in $lines) { if ($script:VT) { [Console]::WriteLine($l) } else { Write-Host $l -ForegroundColor Yellow } }
+    $script:HdrDrawn = $true
+    $script:HeaderStatus = $x[1]
 }
 function Flash-Console {
     try { $f = New-Object 'H.U__BUILD__+FLASHWINFO'; $f.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($f); $f.hwnd = [H.U__BUILD__]::GetAncestor([H.U__BUILD__]::GetConsoleWindow(), 3); $f.dwFlags = 15; $f.uCount = 8; [void][H.U__BUILD__]::FlashWindowEx([ref]$f) } catch { }
@@ -4424,7 +4432,7 @@ function Process-Command($cmd) {
         if (-not $script:OperatorSeen -or $script:Phase -ne 'ok') {
             $first = -not $script:OperatorSeen
             $script:OperatorSeen = $true; $script:Phase = 'ok'; Overlay-Send 'state ok'; Show-Status
-            if ($first) { Write-Host ('  ' + [char]0x25CF + ' ' + (T 'Помощник подключён' 'Helper connected')) -ForegroundColor Green }
+            if ($first) { Write-Host ('  ' + [char]0x25CF + ' ' + (T 'Агент активен' 'Agent active')) -ForegroundColor Green }
         }
     }
     if (-not $script:Preferences.quiet -and -not $viewFrame -and -not $meta -and $name -ne 'viewer_pointer') { Say-Step $name $a }
@@ -4504,7 +4512,7 @@ function Start-Helper {
     $localApproval = $false
     if ($saved -and (Norm-Mode $saved.mode)) { $mode = Norm-Mode $saved.mode }   # after a reboot or a restart nothing is asked again: it reconnects at once
     elseif (-not $mode) {
-        $prompt = T 'Режим помощи · стрелки, Enter, Esc' 'Access mode · arrows, Enter, Esc'
+        $prompt = T 'Режим доступа · стрелки, Enter, Esc' 'Access mode · arrows, Enter, Esc'
         if ([Console]::IsInputRedirected) { $choice = -1; $answer = Read-Host '[1] Confirm  [2] Auto  [3] Unattended'; if ($answer -match '^[1-3]$') { $choice = [int]$answer - 1 } }
         else {
             Enable-VT
@@ -4583,8 +4591,7 @@ function Start-Helper {
     Overlay-Send ('cursor ' + [int]$script:CursorOn); Overlay-Send ('animations ' + [int]$script:AnimationsOn)
     $k = [K__BUILD__.Keys]; $k::VT = $script:VT; $k::Overlay = $script:OverlayIn
     $k::ConfirmEnd = (T 'Сеанс завершён. Код больше не работает.' 'Session ended. The code no longer works.')
-    $k::StPaused = (T 'Пауза: помощник ждёт. Esc — меню' 'Paused: the helper is waiting. Esc = menu'); $k::Continuing = (T 'продолжаем' 'continuing')
-    $k::StRestore = ([char]0x25CC + ' ' + (T 'Ожидание помощника… он подключается по коду' 'Waiting for the helper to connect with the code…')); $k::StRestoreOk = $false
+    $k::StPaused = (T 'Сеанс на паузе' 'Session paused'); $k::Continuing = (T 'сеанс продолжен' 'session resumed')
     if ($r.resumed -and $saved -and $script:Mode -eq 'unattended') { $script:OperatorSeen = $true; Overlay-Send 'state ok' }
     Show-Status
     if (-not $script:Detached -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
@@ -4608,7 +4615,7 @@ function Start-Helper {
                 catch {
                     if ([K__BUILD__.Keys]::Esc) { $script:EndRequested = $true; Write-Host ('  ' + (T 'сеанс завершён (Esc)' 'session ended (Esc)')) -ForegroundColor Yellow; return }
                     $sc = 0; try { $sc = [int]$_.Exception.Response.StatusCode } catch { }
-                    if ($sc -eq 410) { Write-Host (T 'сессия закрыта (помощник завершил её)' 'session closed (ended by the helper)'); $script:FinalEnd = $true; return }
+                    if ($sc -eq 410) { Write-Host (T 'Оператор завершил сеанс' 'The operator ended the session'); $script:FinalEnd = $true; return }
                     if ($sc -eq 401) {   # unknown to the server: it was reset or we were away too long -> register again, same code if possible
                         try {
                             $r = Register-Agent $script:Mode $code $script:Token 'relay lost its state'

@@ -4486,12 +4486,13 @@ function Net-State($st) {
     Show-Status
 }
 
-function Register-Agent($mode, $resume, $resumeToken, $note) {
+function Register-Agent($mode, $resume, $resumeToken, $note, [switch]$LocalApproval) {
     $os = try { (Static-Sys).os } catch { [Environment]::OSVersion.VersionString }
     $body = @{ os = $os; host = $env:COMPUTERNAME; user = $env:USERNAME; mode = $mode; persist = $script:Persist; note = [string]$note; device_id = (Get-DeviceId); viewer_pointer = 1; viewer_keyboard = 1; viewer_realtime = 1; access_request = 1; cursor_artwork = 1 }
     if ($resumeToken) { $body.resume_token = $resumeToken }   # proof that it is the same PC: the server then keeps everything it has
     $body.launch_preferences = $script:Preferences
     if ($resume) { $body.resume = $resume }   # the server may have forgotten us (restart, long outage): ask for the same code back
+    if ($LocalApproval) { $body.local_approval = $true }
     (Api '/a/register' $body $null 20).Content | ConvertFrom-Json
 }
 
@@ -4500,6 +4501,7 @@ function Start-Helper {
     if ($script:Detached -and -not $saved) { return }
     if ($env:HELPER_LOGON -and (-not $saved -or -not $script:Preferences.startup)) { return }
     $mode = Norm-Mode $env:HELPER_MODE
+    $localApproval = $false
     if ($saved -and (Norm-Mode $saved.mode)) { $mode = Norm-Mode $saved.mode }   # after a reboot or a restart nothing is asked again: it reconnects at once
     elseif (-not $mode) {
         $prompt = T 'Режим помощи · стрелки, Enter, Esc' 'Access mode · arrows, Enter, Esc'
@@ -4507,7 +4509,8 @@ function Start-Helper {
         else {
             Enable-VT
             [K__BUILD__.Keys]::VT = $script:VT
-            $choice = [K__BUILD__.Keys]::Choose(@((T '1 · Подтверждать каждое действие' '1 · Confirm each action'), (T '2 · Один запрос на сеанс' '2 · Ask once per session'), (T '3 · Постоянный доступ' '3 · Unattended access')), ('HelperMCP   /   ' + $prompt), (T '↑ ↓ выбор   Enter / Пробел применить   Esc выход' '↑ ↓ select   Enter / Space apply   Esc exit'))
+            $choice = [K__BUILD__.Keys]::Choose(@((T '1 · Подтверждать каждое действие' '1 · Confirm each action'), (T '2 · Разрешить доступ на этот сеанс' '2 · Allow access for this session'), (T '3 · Постоянный доступ' '3 · Unattended access')), ('HelperMCP   /   ' + $prompt), (T '↑ ↓ выбор   Enter / Пробел применить   Esc выход' '↑ ↓ select   Enter / Space apply   Esc exit'), 0, @((T 'Запрашивать согласие на каждое действие.' 'Ask for approval before each action.'), (T 'Открыть оператору экран и управление сразу, до закрытия или переподключения.' 'Allow screen access and control now, until exit or reconnection.'), (T 'Сохранять доступ после перезапуска.' 'Keep access after restart.')))
+            $localApproval = $choice -eq 1 -and [Environment]::UserInteractive
         }
         if ($choice -lt 0) { return }
         $mode = @('confirm','auto','unattended')[$choice]
@@ -4523,7 +4526,7 @@ function Start-Helper {
     while ($true) {   # the server can be unreachable right at the start (no internet yet, VPN still connecting): keep trying
         if ($script:Detached -and [B__BUILD__.Tray]::End) { Forget-Session; [F__BUILD__.Route]::Stop(); return }
         if (Open-HelperConsole) { $script:DetachMayResume = $true; [F__BUILD__.Route]::Stop(); return }
-        try { $r = $(if ($saved) { Register-Agent $mode $saved.code $saved.token $note } else { Register-Agent $mode $null $null '' }); break }
+        try { $r = $(if ($saved) { Register-Agent $mode $saved.code $saved.token $note } else { Register-Agent $mode $null $null '' -LocalApproval:$localApproval }); break }
         catch {
             if ($saved -and [int]$_.Exception.Response.StatusCode -in 403,410) {
                 Forget-Session
@@ -4547,6 +4550,7 @@ function Start-Helper {
         }
     }
     $token = $r.token; $script:Token = $token; $code = $script:Code = $r.code
+    $script:AccessApproved = $localApproval -and ($r.access_granted -eq $true)
     if ($script:Persist) {
         Save-Session $code $token $mode
         if (-not $env:HELPER_NO_AUTOSTART -and $script:Preferences.startup) {

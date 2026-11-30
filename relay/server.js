@@ -1734,16 +1734,21 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       if (dh) { devices.set(dh, code); save(); }
       const profile = endedDevices.get(code);
       const token = crypto.randomBytes(32).toString('hex');
+      const mode = normMode(info.mode);
+      // Only a newly registered agent can offer a fresh, local session grant.
+      const accessGranted = !info.resume && !info.resume_token && info.mode === 'auto' &&
+        info.access_request === 1 && info.local_approval === true;
       const s = newSession({
-        th: sha(token), ip, mode: normMode(info.mode), created: Date.now(), persist: !!info.persist, keepMs: /android/i.test(String(info.os || '')) ? 6 * 3600_000 : undefined,   // a phone that vanished is forgotten after 6 h
+        th: sha(token), ip, mode, accessGranted, created: Date.now(), persist: !!info.persist, keepMs: /android/i.test(String(info.os || '')) ? 6 * 3600_000 : undefined,   // a phone that vanished is forgotten after 6 h
         info: { os: String(info.os || '?').slice(0, 100), host: String(info.host || '?').slice(0, 100), user: String(info.user || '?').slice(0, 100), viewer_pointer: info.viewer_pointer === 1 ? 1 : 0, viewer_keyboard: info.viewer_keyboard === 1 ? 1 : 0,viewer_realtime:info.viewer_realtime===1?1:0, access_request: info.access_request === 1, cursor_artwork: info.cursor_artwork === 1 },
         ...(profile && { note: profile.note, lookForce: profile.lookForce, ...Object.fromEntries(lookKeys.map(key => [key, profile[key]])) }),
       });
       endedDevices.delete(code);
       s.info.launch_preferences = launchPreferences(info.launch_preferences);
       sessions.set(code, s); save();
+      if (accessGranted) evPush(s, { t: Date.now(), type: 'access_granted', data: { source: 'local_mode_selection' } });
       console.log(`+ ${code} ${s.info.user}@${s.info.host} (${s.info.os}) ${s.mode} from ${ip}`);
-      return json(res, 200, { code, token, look: effLook(s) });
+      return json(res, 200, { code, token, access_granted: accessGranted, look: effLook(s) });
     }
 
     if (p.startsWith('/a/')) {

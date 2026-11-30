@@ -320,7 +320,7 @@ try {
   assert.ok(commands.some(c=>c.code===realtime.code&&c.tool==='bye'),'end did not tell the agent to exit');
   console.log('Viewer end requires the control link and closes only the selected session PASS');
   // Secure standby on modes 1 and 2, with approval delivered by the paired agent.
-  const denied = await fakeAgent('Consent-denied',0,0,{access_request:1,mode:'confirm'});
+  const denied = await fakeAgent('Consent-denied',0,0,{access_request:1,mode:'confirm',local_approval:true});
   assert.equal((await admin('request-access',{code:denied.code})).status,409);
   assert.equal((await admin('open',{code:denied.code})).status,403);
   const consent = await fakeAgent('Consent-approved',0,0,{access_request:1,device_id:'consent-fixture-device'});
@@ -351,6 +351,14 @@ try {
   assert.equal(resumed.status,200);
   assert.equal((await fetch(granted.watch)).status,404,'a pre-reconnect viewer survived');
   assert.equal((await preview()).status,403,'cached preview survived a reconnect');
+  const locallyApproved = await fakeAgent('Locally-approved-mode-2',0,0,{access_request:1,mode:'auto',local_approval:true});
+  assert.equal(locallyApproved.access_granted,true,'relay did not acknowledge the device-side choice');
+  assert.equal((await admin('open',{code:locallyApproved.code})).status,200,'local Mode 2 choice still required an operator request');
+  assert.equal(commands.filter(c=>c.code===locallyApproved.code&&c.tool==='request_access').length,0);
+  const resumeLocal = await post(base+'/a/register',{resume:locallyApproved.code,resume_token:locallyApproved.token,mode:'auto',access_request:1,local_approval:true});
+  assert.equal(resumeLocal.status,200);
+  assert.equal((await admin('open',{code:locallyApproved.code})).status,403,'resumed client reused local approval');
+  assert.equal((await admin('end',{code:locallyApproved.code})).status,200);
   let finishMode;
   consent.holdMode = new Promise(resolve => { finishMode = resolve; });
   const modeChange = admin('mode',{code:consent.code,mode:'unattended'});

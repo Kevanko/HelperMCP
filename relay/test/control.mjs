@@ -358,6 +358,17 @@ try {
   const resumeLocal = await post(base+'/a/register',{resume:locallyApproved.code,resume_token:locallyApproved.token,mode:'auto',access_request:1,local_approval:true});
   assert.equal(resumeLocal.status,200);
   assert.equal((await admin('open',{code:locallyApproved.code})).status,403,'resumed client reused local approval');
+  const savedApproval = {resume:locallyApproved.code,resume_token:locallyApproved.token,mode:'auto',access_request:1,resume_approval:true};
+  assert.equal((await post(base+'/a/register',{...savedApproval,resume_token:'wrong-token'})).status,403);
+  const restoredApproval = await post(base+'/a/register',savedApproval);
+  assert.equal(restoredApproval.status,200);
+  assert.equal((await restoredApproval.json()).access_granted,true);
+  assert.equal((await admin('open',{code:locallyApproved.code})).status,200,'authenticated mode 2 could not restore approval');
+  assert.equal((await post(base+'/a/access/revoke',{}, {Authorization:'Bearer '+locallyApproved.token})).status,200);
+  assert.equal((await admin('open',{code:locallyApproved.code})).status,403,'local revocation did not close access');
+  const afterRevocation = await post(base+'/a/register',{...savedApproval,resume_approval:false});
+  assert.equal((await afterRevocation.json()).access_granted,false);
+  assert.equal((await admin('open',{code:locallyApproved.code})).status,403,'registration silently restored revoked access');
   assert.equal((await admin('end',{code:locallyApproved.code})).status,200);
   let finishMode;
   consent.holdMode = new Promise(resolve => { finishMode = resolve; });

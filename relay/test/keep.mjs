@@ -201,7 +201,6 @@ if (PS && process.env.GITHUB_ACTIONS === 'true') {
     const mode2=await waitFor(async()=>(await sessions()).find(s=>s.online && s.mode==='auto'),'mode 2 registration');
     const args={session:mode2.code};
     assert.match((await call('open_viewer',args)).text,/ACCESS_REQUIRED|request access/i);
-    const askedAt=Date.now();
     await approve(agent,mode2.code);
     const view=await call('open_viewer',args);
     assert.ok(!view.err,view.text);
@@ -242,12 +241,9 @@ if (PS && process.env.GITHUB_ACTIONS === 'true') {
     },'mode 2 saved credential resumed at logon',25000);
     const resumed=(await sessions()).find(s=>s.code===mode2.code);
     assert.ok(resumed.online && resumed.mode==='auto' && resumed.kept,'logon lost mode 2 or its code');
-    const blocked=await call('run',{...args,command:'echo should-not-run'});
-    assert.ok(blocked.err && /ACCESS_REQUIRED/.test(blocked.text),blocked.text);
+    const restored=await call('run',{...args,command:'echo restored-local-approval'});
+    assert.ok(!restored.err && /restored-local-approval/.test(restored.text),restored.text);
     assert.equal((await fetch(watch)).status,404,'old viewer remained valid across restart');
-    const resumedToken=fs.readFileSync(TOKEN_FILE,'utf8').trim();
-    assert.equal((await fetch(BASE+'/a/input',{headers:{Authorization:'Bearer '+resumedToken}})).status,409,'native input was available without consent');
-    await sleep(Math.max(0,10_100-(Date.now()-askedAt)));
     const processFilter = startInTray
       ? '$filePattern=[regex]::Escape([IO.Path]::GetFullPath($env:HELPER_FIXTURE_DIR))+"\\\\detach-[0-9a-f]{32}\\.ps1"; ' +
         '$found=@(Get-CimInstance Win32_Process -Filter "Name = \'powershell.exe\'" | Where-Object { $_.CommandLine -match $filePattern }); '
@@ -256,13 +252,21 @@ if (PS && process.env.GITHUB_ACTIONS === 'true') {
     const scheduledPid=Number(scheduler(ownedTask+'if (-not $task) { throw "Helper logon task missing" }; ' + processFilter +
       'if ($found.Count -ne 1) { throw "The scheduled Helper process is ambiguous or missing" }; $found[0].ProcessId'));
     assert.ok(Number.isInteger(scheduledPid) && scheduledPid>0);
-    await approve({pid:scheduledPid},mode2.code);
-    assert.match((await call('run',{...args,command:'echo approved-again'})).text,/approved-again/);
     assert.ok(!(await call('end_session',args)).err);
     await waitFor(() => !fs.existsSync(sfile) && scheduler(ownedTask + 'if ($task) { "registered" }') === '',
       'ending mode 2 removes both the saved session and the logon task', 20000);
-    console.log('Windows Task Scheduler launches mode 2 with the same code, revokes the old viewer, requires fresh local consent and removes autostart when ended PASS');
+    console.log('Windows Task Scheduler restores explicitly approved mode 2, rotates viewer links and removes autostart when ended PASS');
     if(startInTray) console.log('Saved local preference starts the scheduled Helper in the notification area PASS');
+    agent=startAgent(false,'confirm');
+    const mode1=await waitFor(async()=>(await sessions()).find(s=>s.online && s.mode==='confirm'),'mode 1 registration');
+    await approve(agent,mode1.code);
+    const run=()=>call('run',{session:mode1.code,command:'echo native-action-approved'});
+    const refused=await answerDialog(agent,run,'Decline');
+    assert.ok(refused.err && /denied/.test(refused.text),refused.text);
+    const allowed=await answerDialog(agent,run,'Allow');
+    assert.ok(!allowed.err && /native-action-approved/.test(allowed.text),allowed.text);
+    assert.ok(!(await call('end_session',{session:mode1.code})).err);
+    console.log('Windows mode 1 displays Allow and Decline for each command PASS');
   } catch (error) {
     fixtureError = error;
     throw error;

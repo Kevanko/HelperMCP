@@ -2051,6 +2051,7 @@ function Do-SetMode($a) {   # admin panel only (never offered to the AI): switch
     }
     if ($script:Mode -eq 'unattended' -and $m -ne 'unattended') { $script:AccessApproved = $false; Stop-RealtimeInput }
     $script:Mode = $m; [K__BUILD__.Keys]::Unattended = ($m -eq 'unattended')
+    if ($m -ne 'auto') { $script:ResumeApproval = $false }
     if($m -eq 'confirm'){Stop-RealtimeInput}else{Start-RealtimeInput}
     if ($script:Persist) { Save-Session $script:Code $script:Token $m }
     Write-AgentLog "mode changed to $m (by the administrator)"
@@ -2082,6 +2083,7 @@ function Confirm-LocalAccess($message, [int]$seconds) {
         $reject.SetBounds(336, 116, 112, 34)
         $dialog.Controls.AddRange([Windows.Forms.Control[]]@($label, $accept, $reject))
         $dialog.CancelButton = $reject; $dialog.AcceptButton = $reject; $dialog.ActiveControl = $reject
+        $dialog.Add_Shown({ $dialog.Activate() })
         $timer.Interval = if ($script:Detached) { 200 } else { [Math]::Min(40000, $seconds * 1000) }
         $timer.Add_Tick({
             if ([DateTime]::UtcNow -ge $deadline -or ($script:Detached -and [B__BUILD__.Tray]::End)) {
@@ -2101,6 +2103,10 @@ function Do-RequestAccess($a) {
     Write-Orange (T 'Запрос доступа: ответьте в окне подтверждения.' 'Access request: respond in the confirmation window.')
     try { $script:AccessApproved = Confirm-LocalAccess $message ([int][Math]::Max(0, [Math]::Min(35, $left))) }
     finally { $script:AccessWaiting = $false; Show-Status }
+    if ($script:Mode -eq 'auto' -and $script:AccessApproved -and $script:Persist) {
+        $script:ResumeApproval = $true
+        Save-Session $script:Code $script:Token $script:Mode
+    }
     @{ approved = $script:AccessApproved }
 }
 function Do-PressKey($a) {
@@ -3724,11 +3730,10 @@ $script:Token = $null; $script:Mode = 'auto'; $script:Code = $null; $script:Last
 # and after the answer the window focus and the pointer are put back where the AI left them (otherwise a click that was allowed is followed by typing into the wrong window).
 $AskGroup = @{ ui_click = 'input'; ui_set = 'input'; click = 'input'; move = 'input'; drag = 'input'; scroll = 'input'; type_text = 'input'; press_key = 'input'; actions = 'input'; run = 'commands'; start_process = 'commands'; fsop = 'files'; util = 'commands'
     write_file = 'files'; edit_file = 'files'; push_file = 'files'; fetch_file = 'files'; mcp_start = 'mcp'; mcp_call = 'mcp'; net_recover = 'commands'; net_check = 'commands' }
-$script:Allowed = @{}; $script:EndRequested = $false; $script:AiAt = $null; $script:AiPos = $null; $script:AiFg = [IntPtr]::Zero; $script:VT = $false; $script:Snd = @{}
+$script:EndRequested = $false; $script:AiAt = $null; $script:AiPos = $null; $script:AiFg = [IntPtr]::Zero; $script:VT = $false; $script:Snd = @{}
 $Quiet = @{ ui_tree = @('читаю элементы окна', 'reading the window controls'); watch = @('смотрю, что происходит на экране', 'watching the screen'); trace = @('читаю текст на экране', 'reading text on the screen'); agent_log = @('читаю журнал', 'reading the log'); screenshot = @('смотрю на экран', 'looking at the screen'); sysinfo = @('смотрю сведения о системе', 'reading system info'); list_dir = @('смотрю папку', 'listing a folder')
     read_file = @('читаю файл', 'reading a file'); mcp_tools = @('смотрю MCP', 'listing MCP tools'); mcp_stop = @('останавливаю MCP', 'stopping MCP')
     tree = @('смотрю папки', 'looking through folders'); find = @('ищу файлы', 'searching files'); system = @('смотрю состояние системы', 'reading the system state'); sysdata = @('читаю состояние системы', 'reading the system state'); fsop = @('работаю с файлами', 'working with files') }
-function Group-Label($g) { switch ($g) { 'input' { T 'мышь и клавиатура' 'mouse & keyboard' } 'commands' { T 'команды' 'commands' } 'files' { T 'файлы' 'files' } default { 'MCP' } } }
 function Cut($t, $n) { $t = ([string]$t) -replace "[\r\n]+", ' '; if ($t.Length -gt $n) { $t.Substring(0, $n) + '…' } else { $t } }
 function Step-Text($st) {
     $x = $st.x; $y = $st.y
@@ -3857,7 +3862,7 @@ function Get-DeviceId {   # a permanent per-install identity (like an AnyDesk/Ru
 function Norm-Mode($m) {   # confirm: ask before every action. auto: no questions (the default). unattended: like auto, plus Esc only pauses (the admin panel ends it); old agents said 'ask'/'full'
     switch ($m) { 'confirm' { 'confirm' } 'auto' { 'auto' } 'unattended' { 'unattended' } 'ask' { 'confirm' } 'full' { 'auto' } default { $null } }
 }
-function Save-Session($code, $token, $mode) {   # the token is encrypted for this Windows user (DPAPI): the file is useless on another account or PC
+function Save-Session($code, $token, $mode, [switch]$RequireWrite) {   # the token is encrypted for this Windows user (DPAPI)
     try {
         [void](New-Item $StateDir -ItemType Directory -Force)
         # Use DPAPI directly: auto-loading Microsoft.PowerShell.Security may fail
@@ -3868,13 +3873,13 @@ function Save-Session($code, $token, $mode) {   # the token is encrypted for thi
         finally { [Array]::Clear($bytes, 0, $bytes.Length) }
         $pending = $SessionFile + '.' + [guid]::NewGuid().ToString('N') + '.pending'
         try {
-            $session = @{ relay = $RELAY; code = $code; token = $enc; mode = $mode; boot = (Get-BootTime); saved = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } | ConvertTo-Json
+            $session = @{ relay = $RELAY; code = $code; token = $enc; mode = $mode; resume_approval = ($mode -eq 'auto' -and $script:ResumeApproval -eq $true); boot = (Get-BootTime); saved = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } | ConvertTo-Json
             [IO.File]::WriteAllText($pending, $session, (New-Object Text.UTF8Encoding $true))
             if ([IO.File]::Exists($SessionFile)) { [IO.File]::Replace($pending, $SessionFile, [NullString]::Value) }
             else { [IO.File]::Move($pending, $SessionFile) }
         } finally { if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) } }
         if ($env:HELPER_TOKEN_FILE) { Set-Content $env:HELPER_TOKEN_FILE $token -Encoding UTF8 -NoNewline }   # tests only: the plaintext token, so the harness need not re-decrypt DPAPI
-    } catch { Write-AgentLog "cannot save the session: $_"; Write-Host (T 'Не удалось сохранить сеанс: автоматическое восстановление после закрытия не гарантируется.' 'Could not save session: recovery after closing is not guaranteed.') -ForegroundColor Yellow }
+    } catch { if ($RequireWrite) { throw }; Write-AgentLog "cannot save the session: $_"; Write-Host (T 'Не удалось сохранить сеанс: автоматическое восстановление после закрытия не гарантируется.' 'Could not save session: recovery after closing is not guaranteed.') -ForegroundColor Yellow }
 }
 function Load-Session {
     try {
@@ -3886,7 +3891,7 @@ function Load-Session {
         for ($i = 0; $i -lt $encrypted.Length; $i++) { $encrypted[$i] = [Convert]::ToByte($d.token.Substring($i * 2, 2), 16) }
         $bytes = [Security.Cryptography.ProtectedData]::Unprotect($encrypted, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
         try { $tok = [Text.Encoding]::Unicode.GetString($bytes) } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
-        @{ code = $d.code; token = $tok; mode = $d.mode; boot = [int]$d.boot }
+        @{ code = $d.code; token = $tok; mode = $d.mode; resume_approval = ($d.resume_approval -is [bool] -and $d.resume_approval); boot = [int]$d.boot }
     } catch { $null }
 }
 function Save-AgentCopy($f, [switch]$ForDetach) {
@@ -4120,11 +4125,13 @@ function Read-ConsoleMenu {
             return
         }
         $script:AccessApproved = $false
+        $script:ResumeApproval = $false
         Stop-ParallelRuns
         Stop-RealtimeInput
         [F__BUILD__.Live]::Stop()
         $script:Deferred.Clear()
         try {
+            if ($script:Persist) { Save-Session $script:Code $script:Token $script:Mode -RequireWrite }
             [void](Api '/a/access/revoke' @{} $script:Token 6)
             Write-Host (T 'Доступ отозван. Helper ждёт нового запроса.' 'Access revoked. Helper is waiting for a new request.')
         } catch {
@@ -4299,33 +4306,17 @@ function Check-Esc {
     if ([K__BUILD__.Keys]::Esc) { $script:EndRequested = $true; throw 'The user ended the session. Stop all work on this PC now and tell the operator; do not retry.' }
 }
 function Ask-Permission($name, $a) {
-    $g = $AskGroup[$name]; if ($script:Allowed[$g]) { return }
-    $fg = Focus-Before-Question; $d = @(Describe-Action $name $a)
-    if ($script:Detached -or -not $script:KeysOn -or [K__BUILD__.Keys]::MenuOpen) {
-        $message = (T 'Разрешить действие:' 'Allow action:') + "`n" + ($d -join "`n")
-        if (-not (Confirm-LocalAccess (Cut $message 450) 35)) { throw 'The user denied this action or did not respond. Do not repeat it.' }
-        Check-Esc
-        Restore-Focus $fg
-        return
+    $fg = Focus-Before-Question
+    $details = @(Describe-Action $name $a)
+    $message = (T 'Разрешить действие агента?' 'Allow this agent action?') + [Environment]::NewLine + ($details -join [Environment]::NewLine)
+    Play-Sound 'ask'
+    if (-not (Confirm-LocalAccess (Cut $message 450) 35)) {
+        throw 'The user denied this action or did not respond. Do not repeat it.'
     }
-    Play-Sound 'ask'; Flash-Console; $title = $null; try { $title = $Host.UI.RawUI.WindowTitle; $Host.UI.RawUI.WindowTitle = '>> ' + (T 'ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ' 'CONFIRMATION NEEDED') } catch { }
-    [ConsoleKey]$k = [ConsoleKey]::NoName; while ([K__BUILD__.Keys]::Q.TryDequeue([ref]$k)) { }   # keys typed before the question must not answer it
-    Write-Host ''
-    if ($d.Count -eq 1) { Write-Host ('  >> ' + (T 'Разрешить: ' 'Allow: ') + $d[0] + '  ') -ForegroundColor Black -BackgroundColor Yellow }
-    else { Write-Host ('  >> ' + (T 'Разрешить действия:' 'Allow these actions:') + '  ') -ForegroundColor Black -BackgroundColor Yellow; $i = 0; foreach ($x in $d) { $i++; Write-Host "       $i. $x" -ForegroundColor Yellow } }
-    Write-Host ('     [Y] ' + (T 'да' 'yes') + '    [A] ' + (T 'всегда' 'always') + '    [N] ' + (T 'нет' 'no') + '    [Esc] ' + (T 'завершить сеанс' 'end the session')) -ForegroundColor Yellow
-    Write-Host ('     A = ' + (T 'не спрашивать про' 'stop asking about') + ' ' + (Group-Label $g) + ' ' + (T 'до конца сеанса' 'until the session ends')) -ForegroundColor DarkYellow
-    $answer = $null
-    while (-not $answer) {
-        Check-Esc
-        if ([K__BUILD__.Keys]::Q.TryDequeue([ref]$k)) { switch ($k) { 'Y' { $answer = 'y' } 'Enter' { $answer = 'y' } 'A' { $answer = 'a' } 'N' { $answer = 'n' } } } else { Start-Sleep -Milliseconds 40 }
-    }
-    if ($title) { try { $Host.UI.RawUI.WindowTitle = $title } catch { } }
-    if ($answer -eq 'n') { Write-Host ('     ' + (T 'отклонено' 'denied')) -ForegroundColor DarkYellow; throw 'The user denied this action. Do not repeat it; ask the operator what to do instead.' }
-    if ($answer -eq 'a') { $script:Allowed[$g] = $true; Write-Host ('     ' + [char]0x221A + ' ' + (T "дальше без вопросов: $(Group-Label $g)" "no more questions for: $(Group-Label $g)")) -ForegroundColor Green }
-    else { Write-Host ('     ' + [char]0x221A + ' ' + (T 'разрешено' 'allowed')) -ForegroundColor Green }
+    Check-Esc
     Restore-Focus $fg
 }
+
 $GuiTools = 'ui_click', 'ui_set', 'click', 'move', 'drag', 'scroll', 'type_text', 'press_key', 'actions'
 function Resume-State($name, $a) {   # put the window focus and the pointer back where the previous AI action left them
     if ($GuiTools -notcontains $name -or -not $script:AiAt -or ([DateTime]::UtcNow - $script:AiAt).TotalSeconds -gt 90) { return }
@@ -4557,7 +4548,7 @@ function Net-State($st) {
     Show-Status
 }
 
-function Register-Agent($mode, $resume, $resumeToken, $note, [switch]$LocalApproval) {
+function Register-Agent($mode, $resume, $resumeToken, $note, [switch]$LocalApproval, [switch]$ResumeApproval) {
     $os = try { (Static-Sys).os } catch { [Environment]::OSVersion.VersionString }
     $body = @{ os = $os; host = $env:COMPUTERNAME; user = $env:USERNAME; mode = $mode; persist = $script:Persist; note = [string]$note; device_id = (Get-DeviceId); viewer_pointer = 1; viewer_keyboard = 1; viewer_realtime = 1; access_request = 1; cursor_artwork = 1 }
     if ($resumeToken) { $body.resume_token = $resumeToken }   # proof that it is the same PC: the server then keeps everything it has
@@ -4565,6 +4556,7 @@ function Register-Agent($mode, $resume, $resumeToken, $note, [switch]$LocalAppro
     $body.parallel_run = 1
     if ($resume) { $body.resume = $resume }   # the server may have forgotten us (restart, long outage): ask for the same code back
     if ($LocalApproval) { $body.local_approval = $true }
+    if ($ResumeApproval) { $body.resume_approval = $true }
     (Api '/a/register' $body $null 20).Content | ConvertFrom-Json
 }
 
@@ -4574,6 +4566,7 @@ function Start-Helper {
     if ($env:HELPER_LOGON -and (-not $saved -or -not $script:Preferences.startup)) { return }
     $mode = Norm-Mode $env:HELPER_MODE
     $localApproval = $false
+    $script:ResumeApproval = $saved -and $saved.mode -eq 'auto' -and $saved.resume_approval
     if ($saved -and (Norm-Mode $saved.mode)) { $mode = Norm-Mode $saved.mode }   # after a reboot or a restart nothing is asked again: it reconnects at once
     elseif (-not $mode) {
         $prompt = T 'Режим доступа · стрелки, Enter, Esc' 'Access mode · arrows, Enter, Esc'
@@ -4581,7 +4574,7 @@ function Start-Helper {
         else {
             Enable-VT
             [K__BUILD__.Keys]::VT = $script:VT
-            $choice = [K__BUILD__.Keys]::Choose(@((T '1 · Подтверждать каждое действие' '1 · Confirm each action'), (T '2 · Разрешить доступ на этот сеанс' '2 · Allow access for this session'), (T '3 · Постоянный доступ' '3 · Unattended access')), ('HelperMCP   /   ' + $prompt), (T '↑ ↓ выбор   Enter / Пробел применить   Esc выход' '↑ ↓ select   Enter / Space apply   Esc exit'), 0, @((T 'Запрашивать согласие на каждое действие.' 'Ask for approval before each action.'), (T 'Открыть оператору экран и управление сразу, до закрытия или переподключения.' 'Allow screen access and control now, until exit or reconnection.'), (T 'Сохранять доступ после перезапуска.' 'Keep access after restart.')))
+            $choice = [K__BUILD__.Keys]::Choose(@((T '1 · Подтверждать каждое действие' '1 · Confirm each action'), (T '2 · Разрешить доступ на этот сеанс' '2 · Allow access for this session'), (T '3 · Постоянный доступ' '3 · Unattended access')), ('HelperMCP   /   ' + $prompt), (T '↑ ↓ выбор   Enter / Пробел применить   Esc выход' '↑ ↓ select   Enter / Space apply   Esc exit'), 0, @((T 'Запрашивать согласие на каждое действие.' 'Ask for approval before each action.'), (T 'Доступ сохраняется после входа в Windows до отзыва или завершения сеанса.' 'Access resumes at Windows sign-in until revoked or ended.'), (T 'Сохранять доступ после перезапуска.' 'Keep access after restart.')))
             $localApproval = $choice -eq 1 -and [Environment]::UserInteractive
         }
         if ($choice -lt 0) { return }
@@ -4598,7 +4591,7 @@ function Start-Helper {
     while ($true) {   # the server can be unreachable right at the start (no internet yet, VPN still connecting): keep trying
         if ($script:Detached -and [B__BUILD__.Tray]::End) { Forget-Session; [F__BUILD__.Route]::Stop(); return }
         if (Open-HelperConsole) { $script:DetachMayResume = $true; [F__BUILD__.Route]::Stop(); return }
-        try { $r = $(if ($saved) { Register-Agent $mode $saved.code $saved.token $note } else { Register-Agent $mode $null $null '' -LocalApproval:$localApproval }); break }
+        try { $r = $(if ($saved) { Register-Agent $mode $saved.code $saved.token $note -ResumeApproval:$script:ResumeApproval } else { Register-Agent $mode $null $null '' -LocalApproval:$localApproval }); break }
         catch {
             if ($saved -and [int]$_.Exception.Response.StatusCode -in 403,410) {
                 Forget-Session
@@ -4622,7 +4615,8 @@ function Start-Helper {
         }
     }
     $token = $r.token; $script:Token = $token; $code = $script:Code = $r.code
-    $script:AccessApproved = $localApproval -and ($r.access_granted -eq $true)
+    $script:AccessApproved = $r.access_granted -eq $true
+    if ($localApproval -and $script:AccessApproved) { $script:ResumeApproval = $true }
     if ($script:Persist) {
         Save-Session $code $token $mode
         if (-not $env:HELPER_NO_AUTOSTART -and $script:Preferences.startup) {
@@ -4683,8 +4677,9 @@ function Start-Helper {
                     if ($sc -eq 410) { Write-Host (T 'Оператор завершил сеанс' 'The operator ended the session'); $script:FinalEnd = $true; return }
                     if ($sc -eq 401) {   # unknown to the server: it was reset or we were away too long -> register again, same code if possible
                         try {
-                            $r = Register-Agent $script:Mode $code $script:Token 'relay lost its state'
-                            $script:AccessApproved = $false
+                            $r = Register-Agent $script:Mode $code $script:Token 'relay lost its state' -ResumeApproval:$script:ResumeApproval
+                            $script:AccessApproved = $r.access_granted -eq $true
+                            if (-not $r.resumed) { $script:ResumeApproval = $false }
                             Stop-ParallelRuns
                             Stop-RealtimeInput
                             $script:Deferred.Clear()

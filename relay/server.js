@@ -1715,6 +1715,8 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       if (old && resumeHash && safeEq(resumeHash, old.th)) {   // the same PC coming back (internet loss, reboot): same code, same token, nothing lost
         if (old.ending) return json(res, 410, { error: 'this session is ending' });
         const nextMode = normMode(info.mode);
+        const resumeApproved = old.mode === 'auto' && nextMode === 'auto' &&
+          info.access_request === 1 && info.resume_approval === true;
         if (old.info.access_request || info.access_request === 1) {
           const keepViewers = old.mode === 'unattended' && nextMode === 'unattended' && info.access_request === 1;
           clearAccess(want, old, keepViewers ? 'The device reconnected.' : 'The device reconnected. Request access again.', keepViewers);
@@ -1726,9 +1728,10 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         old.info.parallel_run = info.parallel_run === 1 ? 1 : 0;
         old.info.launch_preferences = launchPreferences(info.launch_preferences);
         old.info.access_request = old.info.access_request || info.access_request === 1;
+        if (resumeApproved) old.accessGranted = true;
         old.fastInput?.end();old.info.viewer_realtime=info.viewer_realtime===1?1:0;
         evPush(old, { t: Date.now(), type: 'resumed', note: String(info.note || '').slice(0, 300) }); save();
-        return json(res, 200, { code: want, token: info.resume_token, resumed: true, look: effLook(old) });
+        return json(res, 200, { code: want, token: info.resume_token, resumed: true, access_granted: resumeApproved, look: effLook(old) });
       }
       if (old) return json(res, 403, { error: 'invalid resume credentials' });
       const mine = [...sessions.values()].filter((s) => s.ip === ip).length;

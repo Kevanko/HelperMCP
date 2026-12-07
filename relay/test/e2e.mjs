@@ -1,6 +1,7 @@
 // End-to-end: relay + real agent + MCP client. Run: cd relay && npm test
 // Uses the PowerShell agent on Windows, the Python agent elsewhere. Set AGENT=py|ps to force.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -149,6 +150,18 @@ assert.ok(imgRes.content.some((c) => c.type === 'image' && c.data.length > 20), 
 // fetch_file: a file travels from the remote PC to the operator through the relay
 const blob = Buffer.alloc(300_000); for (let i = 0; i < blob.length; i++) blob[i] = (i * 7 + 3) & 255;
 const blobPath = path.join(tmp, 'blob.bin'); fs.writeFileSync(blobPath, blob);
+// The AI host streams a binary file through the authenticated relay, without a public share.
+const uploadedPath = path.join(tmp, 'прямой файл.zip');
+const uploadEndpoint = new URL(`${BASE}/s/${code}/upload`);
+uploadEndpoint.search = new URLSearchParams({ name: path.basename(blobPath), path: uploadedPath });
+assert.equal((await fetch(uploadEndpoint, { method: 'POST', body: blob })).status, 401);
+assert.ok(!fs.existsSync(uploadedPath), 'anonymous upload reached the device');
+const { stdout: uploadOutput } = await promisify(execFile)(process.execPath,
+  [path.join(root, 'relay/cli.mjs'), 'send', code, blobPath, uploadedPath],
+  { env: { ...process.env, PUBLIC_URL: BASE, OPERATOR_KEY: KEY }, timeout: 30_000 });
+assert.match(uploadOutput, /saved/i);
+assert.deepEqual(fs.readFileSync(uploadedPath), blob, 'direct upload changed the binary bytes');
+console.log('Direct authenticated CLI upload left an identical binary file on the device PASS');
 const ff = txt(await tool('fetch_file', { session: code, path: blobPath }));
 const furl = /(http\S+\/f\/\S+)\s+\(300000 bytes/.exec(ff)?.[1];
 assert.ok(furl, 'fetch_file must return a link, got: ' + ff);

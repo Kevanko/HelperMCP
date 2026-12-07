@@ -292,7 +292,7 @@ async function storeFile(req, rawName, code) {
   try { await pipeline(req, cap, enc, fs.createWriteStream(fp, { mode: 0o600 })); }
   catch (e) { fs.rmSync(fp, { force: true }); throw e; }
   files.set(id, { path: fp, name, size: n, exp: Date.now() + FILE_TTL_MS, code, key, iv, tag: enc.getAuthTag() });
-  return { url: `${baseUrl(req)}/f/${id}/${encodeURIComponent(name)}`, size: n, name };
+  return { id, url: `${baseUrl(req)}/f/${id}/${encodeURIComponent(name)}`, size: n, name };
 }
 function safeUploadName(raw){
   let name=String(raw||'file').normalize('NFC').split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f<>:"|?*\u202a-\u202e\u2066-\u2069]/g,'_').replace(/[. ]+$/g,'').slice(0,120);
@@ -757,7 +757,7 @@ const tools = [
     props: { path: str('File path'), content: str('New content'), append: { type: 'boolean' }, base64: { type: 'boolean', description: 'content is base64 (binary files)' } }, required: ['path', 'content'] },
   { name: 'edit_file', agent: true, description: 'Change part of a text file: replace the exact text old with new. Fails if old is not found or found more than once (add surrounding lines, or all=true). Keeps the encoding, BOM and line endings. Much cheaper and safer than rewriting the file or using sed / PowerShell replace.',
     props: { path: str('File path'), old: str('exact text to replace (copy it from read_file)'), new: str('replacement'), all: { type: 'boolean', description: 'replace every occurrence' } }, required: ['path', 'old', 'new'] },
-  { name: 'push_file', agent: true, ms: (a) => 3_700_000, description: 'Send a file to the remote PC: download url (any http link, or a link of a file the operator uploaded in the live view) to path on the remote PC.',
+  { name: 'push_file', agent: true, ms: (a) => 3_700_000, description: 'Download an HTTP URL to the remote device. For a file on the operator or AI host, use the direct operator upload instead: POST the raw file to /s/<session>/upload?name=<encoded filename>&path=<encoded remote path> with the same operator Authorization as MCP. No public file host is needed.',
     props: { url: str('http(s) link'), path: str('where to save it on the remote PC (full file path)') }, required: ['url', 'path'] },
   { name: 'tree', agent: true, description: 'Folder tree in one call: folders with their item count, files with size, a few levels deep. Much cheaper than list_dir over and over.',
     props: { path: str('Folder'), depth: { type: 'integer', minimum: 1, maximum: 6, description: 'default 2' }, pattern: str('only files matching this glob, e.g. *.log'), max: { type: 'integer', minimum: 10, maximum: 3000, description: 'lines, default 300' } }, required: ['path'] },
@@ -1680,7 +1680,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         sessions: [...sessions].map(([code, x]) => ({ code, os: x.info?.os || '', host: x.info?.host || '', user: x.info?.user || '', mode: x.mode, online: isOnline(x), last_seen_s: contactAge(x), running: x.pending.size, queued: x.queue.length, age_s: Math.round((now - x.created) / 1000), paused: x.paused, kept: x.persist })),
       });
     }
-    const mcp = p === '/mcp' ? [null] : p.match(/^\/s\/([A-Za-z0-9-]+)\/mcp$/);
+    const mcp = p === '/mcp' ? [null] : p.match(/^\/s\/([A-Za-z0-9-]+)\/(mcp|upload)$/);
     if (mcp) {
       const ip = clientIp(req), f = authFails.get(ip);
       if (f && f.n >= AUTH_MAX_FAILS && Date.now() < f.until) return json(res, 429, { error: 'too many wrong keys, try again later' });   // brute-force guard
@@ -1694,6 +1694,31 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       lastBase = baseUrl(req);
       const fixed = mcp[1] ? mcp[1].toUpperCase() : null;
       if (fixed && !sessions.has(fixed)) return json(res, 404, { error: `No such session ${fixed}` });
+      if (mcp[2] === 'upload') {
+        const s = sessions.get(fixed);
+        if (!hasAccess(s) || s.ending) return json(res, 403, { error: 'Access required' });
+        if (!isOnline(s) || s.paused || exclusiveControl(s)) return json(res, 409, { error: 'Device offline, paused or under exclusive control' });
+        const name = url.searchParams.get('name'), dest = url.searchParams.get('path');
+        if (!name || !dest || dest.length > 4096 || /[\x00-\x1f]/.test(dest)) return json(res, 400, { error: 'Valid name and remote path required' });
+        if (Number(req.headers['content-length']) > MAX_FILE) return json(res, 413, { error: 'file too large' });
+        const epoch = s.accessEpoch;
+        const file = await storeFile(req, name, fixed);
+        try {
+          if (sessions.get(fixed) !== s || s.accessEpoch !== epoch || !hasAccess(s) || s.ending) {
+            return json(res, 403, { error: 'Access ended during upload' });
+          }
+          const result = await call(fixed, 'push_file', { url: file.url, path: dest }, 3_700_000);
+          return json(res, 200, { path: result.path || dest, size: file.size, text: result.text });
+        } catch (e) {
+          return json(res, 503, { error: e.message });
+        } finally {
+          const entry = files.get(file.id);
+          if (entry) {
+            files.delete(file.id);
+            fs.rm(entry.path, { force: true }, () => {});
+          }
+        }
+      }
       const raw = await body(req, 1_000_000);
       const server = buildMcp(fixed);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

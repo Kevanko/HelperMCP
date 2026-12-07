@@ -6,6 +6,8 @@
 //   help     every `helpermcp` command
 import https from 'node:https';
 import http from 'node:http';
+import { createReadStream, statSync } from 'node:fs';
+import { basename } from 'node:path';
 
 const KEY = process.env.OPERATOR_KEY || '';
 const PORT = Number(process.env.PORT || 8444);
@@ -79,6 +81,7 @@ function helpText() {
     row('', 'состояние сервера и сессий', 'server and session status'),
     row('panel', 'то же, вживую (Ctrl+C — выход)', 'the same, live (Ctrl+C to leave)'),
     row('link', 'ссылка для друга', 'the link for a friend'),
+    '  ' + G('node relay/cli.mjs send CODE FILE PATH') + t('  передать локальный файл', '  send a local file'),
     row('connect', 'все способы подключить ИИ', 'every way to connect your AI'),
     row('connect claude', 'команда для Claude Code', 'the Claude Code command'),
     row('connect codex', 'команда для Codex (Linux / macOS)', 'the Codex command (Linux / macOS)'),
@@ -156,6 +159,32 @@ if (cmd === 'connect') {
   console.log(one ? one() : connectText()); process.exit(0);
 }
 if (!KEY) { console.error(R('OPERATOR_KEY is not set')); process.exit(1); }
+if (cmd === 'send') {
+  const [session, file, destination] = process.argv.slice(3);
+  try {
+    if (!/^[a-z0-9-]{9}$/i.test(session || '') || !file || !destination) {
+      throw new Error('Usage: node relay/cli.mjs send CODE FILE REMOTE_PATH');
+    }
+    const info = statSync(file);
+    if (!info.isFile()) throw new Error('The local path must be a file.');
+    const endpoint = new URL(`/s/${session.toUpperCase()}/upload`, PUBLIC || `http://127.0.0.1:${PORT}`);
+    if (endpoint.protocol !== 'https:' && endpoint.hostname !== '127.0.0.1') throw new Error('Use an HTTPS relay.');
+    endpoint.search = new URLSearchParams({ name: basename(file), path: destination });
+    const source = createReadStream(file);
+    try {
+      const response = await fetch(endpoint, { method: 'POST', redirect: 'error', duplex: 'half',
+        headers: { authorization: 'Bearer ' + KEY, 'content-type': 'application/octet-stream', 'content-length': String(info.size) },
+        body: info.size ? source : undefined, signal: AbortSignal.timeout(3_900_000) });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) throw new Error(result?.error || `Upload failed (HTTP ${response.status})`);
+      console.log(result.text || `Saved ${result.path} (${result.size} bytes)`);
+    } finally { source.destroy(); }
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 const draw = async (clear) => {
   try { const st = await get('/admin/status'); if (st.error) throw new Error(st.error); process.stdout.write((clear ? '\x1b[2J\x1b[H' : '') + render(st) + '\n'); }
   catch (e) { process.stdout.write((clear ? '\x1b[2J\x1b[H' : '') + R('● ' + t('сервер не отвечает: ', 'the relay is not answering: ') + e.message) + '\n'); }

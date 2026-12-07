@@ -17,6 +17,8 @@ services:
       OPERATOR_KEY: ${OPERATOR_KEY:?required}
       PUBLIC_URL: ${PUBLIC_URL:?required}
       STATE_FILE: /data/state.json
+      MAX_FILE_MB: "5120"
+      MAX_FILE_SPOOL_MB: "8192"
     volumes: ["./data:/data"]
     logging:
       driver: json-file

@@ -286,11 +286,21 @@ function detachViewer(token, v, s, client) {
 async function storeFile(req, rawName, code) {
   const name = safeUploadName(rawName);
   const id = crypto.randomBytes(12).toString('hex'), fp = path.join(FILES_DIR, id);
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > MAX_FILE) throw new Error('file too large');
+  if (declared > availableFileSpool()) throw new Error('file transfer storage limit reached');
   let n = 0;
-  const cap = new Transform({ transform(chunk, _e, cb) { n += chunk.length; n > MAX_FILE ? cb(new Error('file too large')) : cb(null, chunk); } });
+  const cap = new Transform({ transform(chunk, _e, cb) {
+    if (n + chunk.length > MAX_FILE) return cb(new Error('file too large'));
+    if (chunk.length > availableFileSpool()) return cb(new Error('file transfer storage limit reached'));
+    n += chunk.length;
+    fileSpoolInFlight += chunk.length;
+    cb(null, chunk);
+  } });
   const key = crypto.randomBytes(32), iv = crypto.randomBytes(12), enc = crypto.createCipheriv('aes-256-gcm', key, iv);
   try { await pipeline(req, cap, enc, fs.createWriteStream(fp, { mode: 0o600 })); }
   catch (e) { fs.rmSync(fp, { force: true }); throw e; }
+  finally { fileSpoolInFlight -= n; }
   files.set(id, { path: fp, name, size: n, exp: Date.now() + FILE_TTL_MS, code, key, iv, tag: enc.getAuthTag() });
   return { id, url: `${baseUrl(req)}/f/${id}/${encodeURIComponent(name)}`, size: n, name };
 }
@@ -329,8 +339,16 @@ function operatorCursor() {
 const APK_FILE = process.env.APK_FILE || (STATE_FILE ? path.join(path.dirname(STATE_FILE), 'apk', 'helpermcp.apk') : path.join(here, '..', 'android', 'helpermcp.apk'));   // the Android app, built from android/ (see README)
 const FILES_DIR = process.env.FILES_DIR || (STATE_FILE ? path.join(path.dirname(STATE_FILE), 'files') : path.join(os.tmpdir(), 'helpermcp-files'));
 const MAX_FILE = Number(process.env.MAX_FILE_MB || 1024) * 1024 * 1024;
+const MAX_FILE_SPOOL = Number(process.env.MAX_FILE_SPOOL_MB || 0) * 1024 * 1024;
+let fileSpoolInFlight = 0;
 const FILE_TTL_MS = 24 * 3600_000;
 const files = new Map();   // id -> { path, name, size, exp, code, key, iv, tag }: encrypted on disk with a key that lives only in memory, deleted with the session
+function availableFileSpool() {
+  if (!MAX_FILE_SPOOL) return Infinity;
+  let used = fileSpoolInFlight;
+  for (const file of files.values()) used += file.size;
+  return MAX_FILE_SPOOL - used;
+}
 try { fs.rmSync(FILES_DIR, { recursive: true, force: true }); fs.mkdirSync(FILES_DIR, { recursive: true }); } catch { /* best effort */ }
 const regRate = new Map();               // ip -> { n, t }: registrations per minute
 const authFails = new Map();             // ip -> { n, until }: wrong operator keys

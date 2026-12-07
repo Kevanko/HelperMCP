@@ -76,7 +76,15 @@ async function fakeAgent(host,pointer=0,realtime=0,options={}) {
     if(c.tool==='sysdata')data={text:JSON.stringify(c.args.kind==='procs'?{p:[]}:c.args.kind==='adapters'?'Ethernet [Up] if=14 1 Gbit/s; synthetic fixture':{})};
     if(c.tool==='net_check')data={text:JSON.stringify({fixture:true,mode:c.args.mode,routes:[]})};
     if(c.tool==='net_recover')data={text:JSON.stringify(c.args.op==='start'?{job:'1234567890abcdef12345678',status:'worker_running'}:c.args.op==='list'?{jobs:[]}:{id:c.args.job,status:'rolled_back'})};
-    if(c.tool==='fetch_file')data={text:'http://127.0.0.1:9222/json'};
+    if(c.tool==='fetch_file'){
+      if(a.requestedFile){
+        const upload=()=>fetch(base+'/a/file?name=fixture.bin',{method:'POST',
+          headers:{Authorization:'Bearer '+a.token},body:a.requestedFile});
+        assert.equal((await upload()).status,200);
+        assert.equal((await upload()).status,409,'same request accepted a second file');
+      }
+      data={text:'http://127.0.0.1:9222/json'};
+    }
     await post(base+'/a/result',{id:c.id,ok:true,data},{Authorization:'Bearer '+a.token});
   }catch(e){if(!stopping)await sleep(100);}}})();
   return a;
@@ -214,6 +222,16 @@ try {
   assert.equal((await fetch(viewer+'/upload?drop=1&name=x',{method:'POST',body:'denied'})).status,403,'watch link uploaded a file');
   assert.equal(commands.filter(c=>c.tool==='start_process').length,0,'drop executed a file');
   assert.equal((await post(viewer+'/get',{path:'malicious-client.txt'},CH)).status,503,'remote client could send the operator browser to a local service');
+  const unsolicited=await fetch(base+'/a/file?name=unsolicited.bin',{method:'POST',
+    headers:{Authorization:'Bearer '+first.token},body:'unsolicited'});
+  assert.equal(unsolicited.status,403,'authenticated device uploaded without an operator request');
+  first.requestedFile=Buffer.from([0,1,128,255]);
+  const requested=await post(viewer+'/get',{path:'fixture.bin'},CH);
+  assert.equal(requested.status,200);
+  const requestedDownload=new URL((await requested.json()).text);
+  assert.equal(requestedDownload.origin,base,'client substituted its own download link');
+  assert.deepEqual(Buffer.from(await (await fetch(requestedDownload)).arrayBuffer()),first.requestedFile);
+  delete first.requestedFile;
   const gesture='1'.repeat(32);
   assert.equal((await post(viewer+'/input',{a:'pointer',phase:'down',gesture,seq:1,x:10,y:20},CH)).status,200);
   assert.equal((await post(viewer+'/input',{a:'pointer',phase:'up',gesture,seq:2,x:40,y:50},CH)).status,200);

@@ -298,6 +298,12 @@ function safeUploadName(raw){
   let name=String(raw||'file').normalize('NFC').split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f<>:"|?*\u202a-\u202e\u2066-\u2069]/g,'_').replace(/[. ]+$/g,'').slice(0,120);
   if(!name||/^\.+$/.test(name))name='file';if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))name='_'+name;return name;
 }
+function removeFile(id) {
+  const file = files.get(id);
+  if (!file) return;
+  files.delete(id);
+  fs.rm(file.path, { force: true }, () => {});
+}
 
 function makeViewer(c, base = lastBase) {
   if (!hasAccess(sessions.get(c))) throw new Error('Request access on the device first.');
@@ -372,6 +378,9 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
   }
   if (s.ending && tool !== 'bye') return Promise.reject(new Error('The session is ending.'));
   if (!hasAccess(s) && !standbyTools.has(tool)) return Promise.reject(new Error('ACCESS_REQUIRED: request access and wait for the user to approve it on the device.'));
+  if (tool === 'fetch_file' && [...s.pending.values()].some(p => p.tool === 'fetch_file')) {
+    return Promise.reject(new Error('A file download is already requested on this device. Wait for it before requesting another.'));
+  }
   if (tool === 'run' && args.parallel === true && s.info?.parallel_run !== 1) {
     return Promise.reject(new Error('Parallel runs require the current Windows agent. This command was not started.'));
   }
@@ -398,7 +407,8 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
   const id = crypto.randomUUID(), t0 = Date.now();
   const pr = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      const dispatched = s.pending.get(id)?.dispatched;
+      const pending = s.pending.get(id), dispatched = pending?.dispatched;
+      if (pending?.uploadedFile) removeFile(pending.uploadedFile.id);
       s.pending.delete(id); s.queue = s.queue.filter((q) => q.id !== id);   // a caller that gave up must not have its command run later
       const detail = tool === 'run' ? (dispatched ? ' The command was delivered; check its effects before retrying.' : ' The command expired in the relay queue without being delivered.') : '';
       reject(new Error(stuckText(s, timeoutMs, tool) + detail));
@@ -1712,11 +1722,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         } catch (e) {
           return json(res, 503, { error: e.message });
         } finally {
-          const entry = files.get(file.id);
-          if (entry) {
-            files.delete(file.id);
-            fs.rm(entry.path, { force: true }, () => {});
-          }
+          removeFile(file.id);
         }
       }
       const raw = await body(req, 1_000_000);
@@ -1890,14 +1896,38 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
           s.pending.delete(r.id); clearTimeout(pend.timer); if (s.took?.id === r.id) s.took = null;
           adapt(s, pend, r.data?.jpeg?.length || 0);
           if (r.ok && r.data?.miss) recordMiss(s, code, 'auto', { tool: pend.tool, args: pend.argStr, note: String(r.data.text || '').slice(0, 400) });
-          r.ok ? pend.resolve(r.data) : pend.reject(new Error(r.error || 'agent error'));
+          if (r.ok && pend.tool === 'fetch_file') {
+            const file = pend.uploadedFile;
+            if (!file || !files.has(file.id)) pend.reject(new Error('The device did not upload a file for this request.'));
+            else pend.resolve({ text: `${file.url}  (${file.size} bytes, link valid 24 h)` });
+          } else if (r.ok) pend.resolve(r.data);
+          else {
+            if (pend.uploadedFile) removeFile(pend.uploadedFile.id);
+            pend.reject(new Error(r.error || 'agent error'));
+          }
         }
         flush(s);
         return json(res, 200, {});
       }
       if (p === '/a/file' && req.method === 'POST') {
         if (!hasAccess(s) || s.ending) return json(res, 403, { error: 'Access required' });
-        try { return json(res, 200, await storeFile(req, url.searchParams.get('name'), code)); } catch (e) { return json(res, 413, { error: e.message }); }
+        const request = [...s.pending].find(([, pending]) => pending.tool === 'fetch_file' && pending.dispatched);
+        if (!request) return json(res, 403, { error: 'The operator has not requested a file.' });
+        const [id, pending] = request;
+        if (pending.uploading || pending.uploadedFile) return json(res, 409, { error: 'This request already has a file.' });
+        if (Number(req.headers['content-length']) > MAX_FILE) return json(res, 413, { error: 'file too large' });
+        pending.uploading = true;
+        try {
+          const file = await storeFile(req, url.searchParams.get('name'), code);
+          if (sessions.get(code) !== s || s.pending.get(id) !== pending || !hasAccess(s) || s.ending) {
+            removeFile(file.id);
+            return json(res, 403, { error: 'The download request ended during upload.' });
+          }
+          pending.uploadedFile = file;
+          return json(res, 200, file);
+        } catch (e) {
+          return json(res, 413, { error: e.message });
+        } finally { pending.uploading = false; }
       }
       if (p === '/a/state' && req.method === 'POST') {   // the user paused / resumed from the console (Esc menu)
         const st = JSON.parse((await body(req, 2000)) || '{}'); s.paused = !!st.paused;

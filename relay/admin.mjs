@@ -90,6 +90,7 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
         online: !s.ended && d.isOnline(s), access: s.ended ? 'required' : d.hasAccess(s) ? 'active' : s.accessRequest ? 'pending' : 'required', paused: !!s.paused, taken: !!(s.takeover && now - s.takeover < 300_000),
         launch_preferences: d.launchPreferences(s.info?.launch_preferences),
         last_seen_s: d.contactAge(s), created: s.created, ip: s.ip, running: s.pending?.size || 0, queued: s.queue?.length || 0, note: s.note || '', color: s.lookForce || s.lookColor || '', ...d.effLook(s),
+        ...(!s.ended ? d.commandHealth(s) : {}),
         tasks: [...(s.pending || [])].map(([id,p]) => ({
           tool: p.tool, started: p.t0, queued: !p.dispatched,
           cancelId: !p.dispatched && ['run','push_file','fetch_file'].includes(p.tool) ? id : undefined

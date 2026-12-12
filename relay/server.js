@@ -437,6 +437,9 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
   const pr = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       const pending = s.pending.get(id), dispatched = pending?.dispatched;
+      if (pending?.dispatched && !pending.view) {
+        s.expiredDispatch = { id, tool, t: pending.sentAt };
+      }
       if (pending?.uploadedFile) removeFile(pending.uploadedFile.id);
       s.pending.delete(id); s.queue = s.queue.filter((q) => q.id !== id);   // a caller that gave up must not have its command run later
       const detail = tool === 'run' ? (dispatched ? ' The command was delivered; check its effects before retrying.' : ' The command expired in the relay queue without being delivered.') : '';
@@ -451,15 +454,29 @@ function call(code, tool, args = {}, timeoutMs = 60_000, opts = {}) {
 }
 
 // why a command got no answer: the picture can keep a session "online" while the agent's main loop is stuck inside an earlier command
+// A light command can complete while the original command still has no result.
+function oldestDispatch(s) {
+  let first = s.expiredDispatch;
+  for (const p of s.pending.values()) {
+    if (p.dispatched && !p.view && (!first || p.sentAt < first.t)) first = { tool: p.tool, t: p.sentAt };
+  }
+  return first;
+}
+function commandHealth(s) {
+  if (!s.lastPoll || !isOnline(s) || s.paused) return {};
+  const age = Date.now() - s.lastPoll;
+  if (age <= 20_000) return {};
+  return { stuck_s: Math.floor(age / 1000), stuck_in: oldestDispatch(s)?.tool || 'unknown' };
+}
 function stuckText(s, timeoutMs, tool) {
-  const now = Date.now(), poll = s.lastPoll ? Math.round((now - s.lastPoll) / 1000) : null, took = s.took;
+  const now = Date.now(), poll = s.lastPoll ? Math.round((now - s.lastPoll) / 1000) : null, took = oldestDispatch(s);
   const head = `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for the agent`;
   if (s.mode === 'confirm') return head + ` (ask mode: the user has not answered the question on the PC${took ? ' about ' + took.tool : ''} yet).`;   // the agent waits for a key and does not poll meanwhile
   if (poll !== null && poll >= 20) {
-    const busy = took ? ` It is still inside ${took.tool} started ${Math.round((now - took.t) / 1000)}s ago.` : '';
-    return head + `: its main loop has not asked for commands for ${poll}s although the PC is reachable (the live picture is a separate thread).${busy}`
+    const busy = took ? ` No result received for ${took.tool} dispatched ${Math.round((now - took.t) / 1000)}s ago.` : '';
+    return head + `: no command poll for ${poll}s. Video and command polling are independent.${busy}`
       + (took && /^ui_/.test(took.tool) ? ' The accessibility interface of that window does not answer: do not call ui_tree / ui_click / ui_set on it again, use screenshot and click.' : '')
-      + ' Wait a little and retry once (an updated helper frees itself after 20 s); if it stays stuck, the user restarts the helper and the session continues with the same code.';
+      + ' Do not repeat commands until polling resumes and prior results are checked. If polling stays stalled, ask the device user to restart the agent locally.';
   }
   return head + ` (${tool} did not finish in time; the agent is still taking commands, so retry or raise timeout_s).`;
 }
@@ -484,7 +501,7 @@ function flush(s) {
     clearTimeout(s.waitTimer);
     const [cmd] = s.queue.splice(index, 1);
     const pending = s.pending.get(cmd.id);
-    if (pending) pending.dispatched = true;
+    if (pending) { pending.dispatched = true; pending.sentAt = Date.now(); }
     if (pending?.automatedDesktop) {
       s.automatedDesktop = cmd.id;
       if (s.userInputRevision !== s.automatedInputRevision) {
@@ -496,7 +513,6 @@ function flush(s) {
         if (artwork !== (s.cursorArtwork || '')) cmd.cursor_artwork = pending.cursorArtwork = artwork;
       }
     }
-    if (!pending?.view) s.took = { id: cmd.id, tool: cmd.tool, t: Date.now() };   // what the agent is doing now: a time-out can then say "stuck in X" instead of guessing
     json(res, 200, cmd);
   }
 }
@@ -510,7 +526,8 @@ function clearAccess(code, s, reason, keepViewers = false) {
   s.accessRequest = null;
   s.viewerShown = false;
   s.log.length = 0;
-  s.took = null;
+  s.expiredDispatch = null;
+  s.lastPoll = null;
   s.lastC = null;
   s.lastS = null;
   s.takeover = 0;
@@ -678,7 +695,7 @@ const tools = [
     run: async () => ({
       text: JSON.stringify([...sessions].map(([code, s]) => ({
         code, os: s.info.os, host: s.info.host, user: s.info.user, mode: s.mode,
-        online: isOnline(s), access: hasAccess(s) ? 'active' : s.accessRequest ? 'pending' : 'required', last_seen_s: contactAge(s), ...(s.lastPoll && isOnline(s) && Date.now() - s.lastPoll > 20_000 ? { stuck_s: Math.round((Date.now() - s.lastPoll) / 1000), stuck_in: s.took?.tool || '?' } : {}),
+        online: isOnline(s), access: hasAccess(s) ? 'active' : s.accessRequest ? 'pending' : 'required', last_seen_s: contactAge(s), ...commandHealth(s),
         connected_s: Math.round((Date.now() - s.created) / 1000), paused: s.paused, kept: s.persist, events: s.events.length,
         last_event: s.events.length ? { type: s.events[s.events.length - 1].type, ago_s: Math.round((Date.now() - s.events[s.events.length - 1].t) / 1000) } : undefined,
       })), null, 2),
@@ -1143,6 +1160,7 @@ const byToken = (req) => {
 // ---- the admin panel (/admin): see admin.mjs
 const ADMIN_DIR = process.env.ADMIN_DIR || (STATE_FILE ? path.dirname(STATE_FILE) : path.join(os.tmpdir(), 'helpermcp-admin'));
 const adminHandle = makeAdminHandler({
+  commandHealth,
   look: humanLook, globalLook, settings, effLook, launchPreferences, isOnline, hasAccess, requestAccess, clearAccess, contactAge, call, save, dir: ADMIN_DIR, here, sessions, endedDevices, makeViewer, endSession, forgetDevice, json, text, body, clientIp, baseUrl, ONLINE_MS,
   audit: (type, data) => { try { actWrite({ t: new Date().toISOString(), sid: 'admin', dev: '', kind: 'event', type, data: JSON.stringify(data) }); } catch { /* optional */ } },
   transfers: () => ({
@@ -1621,6 +1639,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       }
       if (p === '/a/poll' && req.method === 'GET') {
         s.lastPoll = Date.now();   // the main loop asked for work: unlike the picture upload, this proves the agent can take commands
+        if (url.searchParams.get('w') !== '0') s.expiredDispatch = null;
         if (url.searchParams.get('w') !== '0' && s.automatedDesktop && !s.pending.has(s.automatedDesktop)) s.automatedDesktop = null;
         if (s.lookPending) { s.lookPending = false; pushLook(code, s).catch(() => { s.lookPending = true; }); }
         if (url.searchParams.get('w') === '0' && !s.queue.length) { res.writeHead(204); return res.end(); }   // agent busy with a long call: just peek
@@ -1660,10 +1679,11 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
           r = { id: req.headers['x-result-id'], ok: true, data: { ...meta, jpeg: buf, mime: ct } };
         } else r = JSON.parse(await body(req, 25_000_000));
         if (s.automatedDesktop === r.id) s.automatedDesktop = null;
+        if (s.expiredDispatch?.id === r.id) s.expiredDispatch = null;
         const pend = s.pending.get(r.id);
         if (pend) {
           if (r.ok && pend.cursorArtwork !== undefined) s.cursorArtwork = pend.cursorArtwork;
-          s.pending.delete(r.id); clearTimeout(pend.timer); if (s.took?.id === r.id) s.took = null;
+          s.pending.delete(r.id); clearTimeout(pend.timer);
           adapt(s, pend, r.data?.jpeg?.length || 0);
           if (r.ok && r.data?.miss) recordMiss(s, code, 'auto', { tool: pend.tool, args: pend.argStr, note: String(r.data.text || '').slice(0, 400) });
           if (r.ok && pend.tool === 'fetch_file') {

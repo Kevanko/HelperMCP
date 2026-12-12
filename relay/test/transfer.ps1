@@ -2,10 +2,30 @@
 $root=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'agent/agent.ps1'),[ref]$null,[ref]$errors)
 if($errors){throw 'Agent parser failed'}
-foreach($name in 'Full','Do-PushFile','Complete-ParallelRuns','Wait-FileOperation','Do-FetchFile','Zip-Dir'){
+foreach($name in 'Full','Do-PushFile','Complete-ParallelRuns','Wait-FileOperation','Do-FetchFile','Zip-Dir','Wait-TreeCleanup','Stop-Tree','Read-RunResult'){
  $fn=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
  Invoke-Expression $fn.Extent.Text.Replace('__BUILD__','TransferQa')
 }
+# Command deadlines: simulate a cleanup utility that never returns.
+function Start-IdleFixture {
+ $psi=[Diagnostics.ProcessStartInfo]::new()
+ $psi.FileName=Join-Path $PSHOME 'powershell.exe'
+ $psi.Arguments='-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+ $psi.CreateNoWindow=$true
+ $psi.UseShellExecute=$false
+ [Diagnostics.Process]::Start($psi)
+}
+$idle=Start-IdleFixture
+$clock=[Diagnostics.Stopwatch]::StartNew()
+Wait-TreeCleanup $idle
+if ($clock.Elapsed.TotalSeconds -gt 6) {throw 'unbounded cleanup'}
+$idle=Start-IdleFixture
+try {
+ $work=@{Process=$idle; Deadline=[DateTime]::UtcNow.AddSeconds(-1); Seconds=1}
+ $result=Read-RunResult $work
+ if (!$work.StopAttempted -or !$idle.WaitForExit(2000) -or $result.text -ne '[timeout after 1s]') {throw 'deadline missed'}
+} finally {if (!$idle.HasExited) {$idle.Kill()}; $idle.Dispose()}
+Write-Output 'Hung cleanup and expired command PASS'
 # Result delivery: an unacknowledged result must not starve other completed runs.
 $script:ParallelRuns=@{one=@{Result=@{id='one'}};two=@{Result=@{id='two'}}}
 $first=@($script:ParallelRuns.Keys)[0]

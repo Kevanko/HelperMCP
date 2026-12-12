@@ -2182,6 +2182,7 @@ function Read-RunResult($work) {
         return @{ text = Clip ("[exit $($p.ExitCode)]`n" + $work.Output.Result + (Plain-Err $work.ErrorOutput.Result)) }
     }
     if ([DateTime]::UtcNow -ge $work.Deadline) {
+        $work.StopAttempted = $true
         if (-not $p.HasExited) { Stop-Tree $p }
         return @{ text = "[timeout after $($work.Seconds)s]" }
     }
@@ -2196,7 +2197,7 @@ function Do-Run($a) {
             Start-Sleep -Milliseconds 120
         }
     } finally {
-        if (-not $work.Process.HasExited) { Stop-Tree $work.Process }
+        if (-not $work.StopAttempted -and -not $work.Process.HasExited) { Stop-Tree $work.Process }
         $work.Process.Dispose()
     }
 }
@@ -2215,7 +2216,7 @@ function Complete-ParallelRuns {
             try { $result.data = Read-RunResult $work }
             catch { $result.ok = $false; $result.error = $_.Exception.Message }
             if ($result.ok -and -not $result.data) { continue }
-            if (-not $work.Process.HasExited) { Stop-Tree $work.Process }
+            if (-not $work.StopAttempted -and -not $work.Process.HasExited) { Stop-Tree $work.Process }
             $work.Process.Dispose()
             $work.Result = $result
         }
@@ -3390,8 +3391,25 @@ function Do-McpCall($a) {
     @{ content = @($r.content); isError = [bool]$r.isError }
 }
 # uvx/npx start the real server as a grandchild: kill the whole tree, not just the wrapper
+function Wait-TreeCleanup($cleanup) {
+    try {
+        if (-not $cleanup.WaitForExit(2500)) {
+            try { $cleanup.Kill() } catch { }
+            Write-Warning 'Process tree cleanup timed out. Descendant processes may still be running.'
+        }
+    } finally { $cleanup.Dispose() }
+}
 function Stop-Tree($proc) {
-    try { & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null } catch { }
+    if ($proc.HasExited) { return }
+    try {
+        # Never inherit the PowerShell pipeline or wait indefinitely for taskkill.
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, 'taskkill.exe')
+        $start.Arguments = "/PID $($proc.Id) /T /F"
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        Wait-TreeCleanup ([Diagnostics.Process]::Start($start))
+    } catch { Write-Warning 'Process tree cleanup failed. Checking the original process.' }
     try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
 }
 function Do-McpStop($a) {

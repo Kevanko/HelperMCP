@@ -7,7 +7,31 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
+import vm from 'node:vm';
 import {createAdmin} from '../admin.mjs';
+
+// Video can stay online after command polling stops. A later short result
+// must not erase the oldest unanswered command, even at its timeout.
+{
+  const src=fs.readFileSync(new URL('../server.js',import.meta.url),'utf8');
+  const health=vm.runInNewContext(src.slice(src.indexOf('function oldestDispatch('),src.indexOf('function flush('))+';commandHealth',
+    {Date:{now:()=>100000},isOnline:s=>s.online});
+  const s={online:true,lastPoll:5000,pending:new Map([
+    ['a',{tool:'run',sentAt:1000,dispatched:true}],
+    ['b',{tool:'sysinfo',sentAt:2000,dispatched:true}],
+    ['c',{tool:'write_file',dispatched:false}],
+  ])};
+  s.pending.delete('b');
+  assert.equal(health(s).stuck_in,'run');
+  s.pending.delete('a');
+  s.expiredDispatch={id:'a',tool:'run',t:1000};
+  assert.equal(health(s).stuck_s,95);
+  assert.equal(health(s).stuck_in,'run');
+  s.lastPoll=99000;
+  assert.equal(health(s).stuck_s,undefined);
+  s.lastPoll=5000;s.online=false;
+  assert.equal(health(s).stuck_s,undefined);
+}
 
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hm-session-state-'));
 const port=22000+Math.floor(Math.random()*1000), base=`http://127.0.0.1:${port}`, key='state-fixture-only';

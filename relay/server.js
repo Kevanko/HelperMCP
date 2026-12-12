@@ -519,6 +519,11 @@ function flush(s) {
         if (artwork !== (s.cursorArtwork || '')) cmd.cursor_artwork = pending.cursorArtwork = artwork;
       }
     }
+    if (cmd.tool === 'request_access') {
+      // Both times come from the relay. Time spent queued cannot extend consent.
+      if (pending) pending.consentId = cmd.args.request;
+      cmd.args = { ...cmd.args, relay_sent_ms: Date.now() };
+    }
     json(res, 200, cmd);
   }
 }
@@ -561,11 +566,12 @@ async function requestAccess(code) {
   if (s.accessRequest) return s.accessRequest.result;
   if (Date.now() - (s.lastAccessRequest || 0) < 10_000) throw new Error('Wait before requesting access again.');
   s.lastAccessRequest = Date.now();
-  const request = { id: crypto.randomUUID() };
+  const request = { id: crypto.randomUUID(), deadline: Date.now() + 40_000 };
   s.accessRequest = request;
   request.result = (async () => {
     try {
-      const reply = await call(code, 'request_access', { request: request.id, deadline_ms: Date.now() + 40_000 }, 42_000, { human: true });
+      const reply = await call(code, 'request_access', { request: request.id, deadline_ms: request.deadline }, 42_000, { human: true });
+      if (Date.now() >= request.deadline) throw new Error('Access request expired.');
       if (sessions.get(code) !== s || s.accessRequest !== request || s.ending || reply?.approved !== true) {
         throw new Error('The user did not approve access.');
       }
@@ -1718,6 +1724,14 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
             if (pend.uploadedFile) removeFile(pend.uploadedFile.id);
             pend.reject(new Error(r.error || 'agent error'));
           }
+        }
+        if (pend?.tool === 'request_access') {
+          // Wait for the consent decision above before acknowledging the specific reply.
+          const current = s.accessRequest;
+          const accepted = current && current.id === pend.consentId && r.ok && r.data?.approved === true &&
+            await current.result.then(() => true, () => false);
+          flush(s);
+          return json(res, 200, { approval_accepted: !!accepted && s.accessGranted === true && !s.ending });
         }
         flush(s);
         return json(res, 200, {});

@@ -90,7 +90,8 @@ async function fakeAgent(host,pointer=0,realtime=0,options={}) {
       }
       data={text:'http://127.0.0.1:9222/json'};
     }
-    await post(base+'/a/result',{id:c.id,ok:true,data},{Authorization:'Bearer '+a.token});
+    const response=await post(base+'/a/result',{id:c.id,ok:true,data},{Authorization:'Bearer '+a.token});
+    if(c.tool==='request_access')a.consentAck=(await response.json()).approval_accepted;
   }catch(e){if(!stopping)await sleep(100);}}})();
   return a;
 }
@@ -394,6 +395,13 @@ try {
   consent.pausePolling=false;
   assert.deepEqual((await Promise.all([firstAsk,secondAsk])).map(r => r.status),[200,200]);
   assert.equal(commands.filter(c => c.code === consent.code && c.tool === 'request_access').length,1,'duplicate access dialog');
+  // A queued request gets only its remaining lifetime. Local approval is saved only after acknowledgement.
+  const prompt = commands.find(c=>c.code===consent.code&&c.tool==='request_access').args;
+  const remaining = prompt.deadline_ms - prompt.relay_sent_ms;
+  assert.ok(remaining > 0 && remaining < 40000,'queued consent received a fresh deadline');
+  for(let n=0;n<50&&(consent.consentAck===undefined||denied.consentAck===undefined);n++)await sleep(20);
+  assert.equal(denied.consentAck,false,'decline acknowledged as a grant');
+  assert.equal(consent.consentAck,true,'missing acknowledgement of explicit approval');
   const granted = await (await admin('open',{code:consent.code})).json();
   assert.equal((await preview()).status,200);
   const resumed = await post(base+'/a/register',{resume:consent.code,resume_token:consent.token,mode:'auto',persist:true,access_request:1});

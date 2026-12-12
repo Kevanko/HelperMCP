@@ -169,6 +169,20 @@ $agentSource = [IO.File]::ReadAllText((Join-Path $root 'agent/agent.ps1'))
     Write-Output 'Expired mode requests are rejected before opening local consent PASS'
 }
 & {
+    # Server-relative expiry must ignore local clock skew without refreshing queued prompts.
+    $timing = [regex]::Match($agentSource, '(?ms)^function Get-ConsentSeconds.*?^\}')
+    Assert $timing.Success 'missing consent timing function'
+    Invoke-Expression $timing.Value
+    foreach ($hours in @(-7,0,7)) {
+        $sent = [DateTimeOffset]::UtcNow.AddHours($hours).ToUnixTimeMilliseconds()
+        foreach ($case in @(@(40000,35),@(12500,12),@(999,0),@(0,0),@(-1000,0),@(40001,0))) {
+            $seconds = Get-ConsentSeconds @{relay_sent_ms=$sent; deadline_ms=($sent + $case[0])}
+            Assert ($seconds -eq $case[1]) "incorrect dialog budget at offset $hours"
+        }
+    }
+    Assert ((Get-ConsentSeconds @{deadline_ms=1}) -eq 0) 'legacy expired consent was renewed'
+}
+& {
     # Only refer to the confirmation window after its Shown event.
     $status = [regex]::Match($agentSource, '(?ms)^function Status-Text .*?^\}')
     Invoke-Expression $status.Value

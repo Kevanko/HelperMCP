@@ -2099,7 +2099,7 @@ function Confirm-LocalAccess($message, [int]$seconds) {
     }
     $dialog = $null
     $timer = $null
-    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     try {
         $dialog = New-Object Windows.Forms.Form -ErrorAction Stop
         $timer = New-Object Windows.Forms.Timer -ErrorAction Stop
@@ -2125,23 +2125,29 @@ function Confirm-LocalAccess($message, [int]$seconds) {
             $dialog.Activate()
             if ($script:AccessWaiting) { $script:AccessDialogVisible = $true; Show-Status }
         })
-        $timer.Interval = if ($script:Detached) { 200 } else { [Math]::Min(40000, $seconds * 1000) }
+        $timer.Interval = 200
         $timer.Add_Tick({
-            if ([DateTime]::UtcNow -ge $deadline -or ($script:Detached -and [B__BUILD__.Tray]::End)) {
+            if ($elapsed.Elapsed.TotalSeconds -ge $seconds -or ($script:Detached -and [B__BUILD__.Tray]::End)) {
                 $dialog.DialogResult = 'No'; $dialog.Close()
             }
         })
         $timer.Start()
-        return ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes)
+        return ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes -and $elapsed.Elapsed.TotalSeconds -lt $seconds)
     } catch {
         Write-AgentLog ('Consent dialog failed: ' + $_.Exception.GetType().Name)
         Write-Orange (T 'Не удалось открыть окно подтверждения. Запрос отклонён.' 'Could not display the confirmation window. Request denied.')
         return $false
     } finally { if ($timer) { $timer.Dispose() }; if ($dialog) { $dialog.Dispose() } }
 }
+function Get-ConsentSeconds($a) {
+    $sent = if ($null -ne $a.relay_sent_ms) { [long]$a.relay_sent_ms } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+    $ms = [long]$a.deadline_ms - $sent
+    if ($sent -le 0 -or $ms -lt 1000 -or $ms -gt 40000) { return 0 }
+    return [int][Math]::Min(35.0, [Math]::Floor($ms / 1000))
+}
 function Do-RequestAccess($a) {
     if ([string]$a.request -notmatch '^[0-9a-f-]{36}$' -or -not $a.deadline_ms) { return @{ approved = $false } }
-    $left = [Math]::Floor(([long]$a.deadline_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)
+    $left = Get-ConsentSeconds $a
     $message = T 'Оператор запрашивает доступ к экрану и управлению. Разрешайте доступ, только если ожидаете этот запрос.' 'An operator is requesting screen access and control. Allow only if you expect this request.'
     if ($left -lt 1 -or -not [Environment]::UserInteractive) {
         Write-Orange (T 'Окно не открыто. Запрос истёк или рабочий стол недоступен.' 'Dialog unavailable. The request expired or no interactive desktop is available.')
@@ -2152,17 +2158,14 @@ function Do-RequestAccess($a) {
     $script:AccessDialogVisible = $false
     try {
         Show-Status
-        $script:AccessApproved = Confirm-LocalAccess $message ([int][Math]::Min(35, $left))
+        $decision = Confirm-LocalAccess $message $left
     } finally {
         $script:AccessWaiting = $false
         $script:AccessDialogVisible = $false
         Show-Status
     }
-    if ($script:Mode -eq 'auto' -and $script:AccessApproved -and $script:Persist) {
-        $script:ResumeApproval = $true
-        Save-Session $script:Code $script:Token $script:Mode
-    }
-    @{ approved = $script:AccessApproved }
+    # A click alone must not persist a late or cancelled request.
+    @{ approved = ($decision -eq $true) }
 }
 function Do-PressKey($a) {
     $kc = $null; try { $kc = [V__BUILD__.Caret]::Get() } catch { }; $kr = [V__BUILD__.Probe]::FgRect(); $am = Arrow-Mask; $pb = Probe-Take $kr (@(Caret-Mask $kc) + $am)
@@ -4682,7 +4685,25 @@ function Process-Command($cmd) {
     if (-not $quietCall) { Overlay-Send 'idle' }
     if (-not $script:Preferences.quiet -and -not $quietCall) { if ($res.ok) { Write-Host ('     ' + [char]0x221A + ' ' + (T 'готово' 'done')) -ForegroundColor Green } else { Write-Host ('     x ' + (Cut $res.error 120)) -ForegroundColor Red } }
     for ($attempt = 0; $attempt -lt 5; $attempt++) {   # a lost result would leave the operator waiting for a call that already finished
-        try { Post-Result $res $script:Token; break }
+        try {
+            if ($name -eq 'request_access') {
+                $reply = Api '/a/result' $res $script:Token 60
+                if ($res.ok -and $res.data.approved -eq $true) {
+                    $ack = $reply.Content | ConvertFrom-Json
+                    if ($ack.approval_accepted -is [bool] -and $ack.approval_accepted) {
+                        $script:AccessApproved = $true
+                        if ($script:Mode -eq 'auto' -and $script:Persist) {
+                            $script:ResumeApproval = $true
+                            Save-Session $script:Code $script:Token $script:Mode
+                        }
+                    } else {
+                        Write-Orange (T 'Реле не подтвердило запрос. Доступ закрыт.' 'The relay did not accept the request. Access remains closed.')
+                    }
+                    Show-Status
+                }
+            } else { Post-Result $res $script:Token }
+            break
+        }
         catch { $sc = 0; try { $sc = [int]$_.Exception.Response.StatusCode } catch { }; if ($sc -eq 401 -or $sc -eq 410) { break }; Start-Sleep (1 + $attempt) }
     }
 }

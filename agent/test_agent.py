@@ -13,3 +13,23 @@ if os.path.isdir("/proc/self"):   # Linux: the live System panel snapshot reads 
     assert all(len(r) == 7 and isinstance(r[1], str) and r[6] in ("", "!") for r in j["p"]), j["p"][:2]
     assert os.getpid() in [r[0] for r in j["p"]] or j["p"], "the snapshot lists processes"
     print("system snapshot ok")
+
+# File integrity: a short HTTP response must not overwrite an existing file.
+import io, tempfile
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as folder:
+    dest = os.path.join(folder, "saved")
+    with open(dest, "wb") as target:
+        target.write(b"original")
+    for length in (8, 3):
+        response = io.BytesIO(b"abc")
+        response.headers = {"Content-Length": str(length)}
+        with patch("urllib.request.urlopen", return_value=response):
+            try:
+                m.push_file({"path": dest, "url": "https://example.invalid/test"})
+                assert length == 3
+            except IOError as exc:
+                assert length == 8 and "Incomplete download" in str(exc)
+        with open(dest, "rb") as target:
+            assert target.read() == (b"original" if length == 8 else b"abc")
+        assert os.listdir(folder) == ["saved"]

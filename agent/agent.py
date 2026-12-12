@@ -1295,12 +1295,30 @@ def push_file(a):
     path = os.path.expanduser(a["path"]); os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     req = urllib.request.Request(a["url"], headers={"User-Agent": "helpermcp"})
     n = 0
-    with urllib.request.urlopen(req, timeout=3600) as r, open(path + ".part", "wb") as f:
-        while True:
-            b = r.read(1 << 20)
-            if not b: break
-            f.write(b); n += len(b)
-    os.replace(path + ".part", path)
+    import tempfile
+    tmp = None
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as r:
+            length = r.headers.get("Content-Length")
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                             suffix=".part", delete=False) as f:
+                tmp = f.name
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+                    n += len(b)
+                if length is not None and n != int(length):
+                    raise IOError(f"Incomplete download: expected {length} bytes, got {n}")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     return {"text": f"saved {path} ({human(n)})"}
 
 

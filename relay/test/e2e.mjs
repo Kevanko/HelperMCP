@@ -509,6 +509,13 @@ console.log('look controls ok');
   const ok = await login(cred.user, cred.password); assert.equal(ok.status, 200);
   const ck = /hm_admin=[0-9a-f]{64}/.exec(ok.headers.get('set-cookie') || '')?.[0]; assert.ok(ck && /HttpOnly/.test(ok.headers.get('set-cookie')) && /SameSite=Strict/.test(ok.headers.get('set-cookie')), 'cookie is HttpOnly + SameSite=Strict');
   const { csrf } = await ok.json(), H = { cookie: ck, 'x-csrf': csrf, 'content-type': 'application/json' };
+  // Admin monitoring: only authenticated, minimal metadata; no content or download links.
+  for (const resource of ['events', 'transfers']) assert.equal((await A(resource)).status,401);
+  const transfers = await (await A('transfers',{headers:H})).json();
+  assert.ok(transfers.items.some(t => t.state === 'received' && t.bytes > 0));
+  assert.ok(transfers.items.every(t => !('url' in t || 'path' in t || 'key' in t)));
+  const events = await (await A('events',{headers:H})).json();
+  assert.ok(events.length && events.every(e => !('a' in e || 'out' in e || 'data' in e)));
   const list = await (await A('sessions', { headers: { cookie: ck } })).json(); assert.ok(list.some((x) => x.code === code && x.online), 'the session list shows the connected PC');
   assert.equal((await A('open', { method: 'POST', headers: { cookie: ck, 'content-type': 'application/json' }, body: JSON.stringify({ code }) })).status, 403, 'a POST without the CSRF header is refused');
   assert.equal((await A('open', { method: 'POST', headers: { ...H, origin: 'http://evil.example' }, body: JSON.stringify({ code }) })).status, 403, 'a foreign Origin is refused');

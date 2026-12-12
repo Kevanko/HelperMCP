@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-const source=fs.readFileSync(new URL('../server.js',import.meta.url),'utf8');
+const source=fs.readFileSync(new URL('../viewer-page.mjs',import.meta.url),'utf8');
 const queue=source.slice(source.indexOf('function resetPictures('),source.indexOf('const sleep=ms=>',source.indexOf('function queuePicture(')));
 assert.ok(queue.includes('renderPending>=3'));
 const ctx=vm.createContext({renderPending:0,renderEpoch:0,waitFull:false,ended:false,chain:Promise.resolve(),abort:{abort(){ctx.aborted++}},aborted:0});

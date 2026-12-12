@@ -2219,10 +2219,20 @@ function Complete-ParallelRuns {
             $work.Process.Dispose()
             $work.Result = $result
         }
+        if ($work.RetryAt -and [DateTime]::UtcNow -lt $work.RetryAt) { continue }
         try {
             [void](Api '/a/result' $work.Result $script:Token 2)
             $script:ParallelRuns.Remove($id)
-        } catch { break }
+        } catch {
+            # A failed acknowledgement must not starve other deadlines.
+            $work.Attempts = 1 + [int]$work.Attempts
+            if ($work.Attempts -ge 5) {
+                Write-Warning 'Result delivery failed after five attempts.'
+                $script:ParallelRuns.Remove($id)
+            } else {
+                $work.RetryAt = [DateTime]::UtcNow.AddSeconds([math]::Pow(2, $work.Attempts - 1))
+            }
+        }
     }
 }
 function Plain-Err($t) {   # powershell.exe sends errors as CLIXML when its output is redirected: turn that back into plain lines (and fewer tokens)
@@ -2253,19 +2263,49 @@ function Do-ReadFile($a) {
     try { $buf = New-Object byte[] ([Math]::Min($max, $fs.Length)); [void]$fs.Read($buf, 0, $buf.Length) } finally { $fs.Dispose() }
     @{ text = [Text.Encoding]::UTF8.GetString($buf) }
 }
+function Wait-FileOperation($task) {
+    # Keep cancellation responsive within the current, already approved command.
+    while (-not $task.IsCompleted -and -not ([IAsyncResult]$task).AsyncWaitHandle.WaitOne(150)) {
+        Pump-Light
+        if ($script:EndRequested -or $script:Deferred.tool -contains 'bye') {
+            throw 'File transfer cancelled: session ended.'
+        }
+    }
+    $task.GetAwaiter().GetResult()
+}
 # Upload a file to the relay and return a download link for the operator.
 function Do-FetchFile($a) {
     $f = (Resolve-Path -LiteralPath $a.path).Path
-    if (Test-Path -LiteralPath $f -PathType Container) {   # a folder travels as one zip
-        $d = Join-Path $env:TEMP ('helpermcp-zip-' + [guid]::NewGuid().ToString('N').Substring(0, 8)); [void](New-Item -ItemType Directory $d); $script:TmpDirs += $d
-        $z = Join-Path $d ((Split-Path $f.TrimEnd('\') -Leaf).TrimEnd(':') + '.zip'); Zip-Dir $f $z; $f = $z
-    }
-    $pp = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+    Add-Type -AssemblyName System.Net.Http
+    $client = [Net.Http.HttpClient]::new()
+    $stream = $null; $content = $null; $response = $null; $archive = $null
     try {
-        $resp = Invoke-WebRequest -Uri ("$RELAY/a/file?name=" + [Uri]::EscapeDataString((Split-Path $f -Leaf))) -Method Post -InFile $f `
-            -Headers @{ Authorization = "Bearer $script:Token" } -ContentType 'application/octet-stream' -TimeoutSec 3600 -UseBasicParsing
-    } finally { $ProgressPreference = $pp }
-    $d = $resp.Content | ConvertFrom-Json
+        if (Test-Path -LiteralPath $f -PathType Container) {
+            $folder = Join-Path $env:TEMP ('helpermcp-zip-' + [guid]::NewGuid().ToString('N'))
+            [void](New-Item -ItemType Directory -Path $folder)
+            $archive = Join-Path $folder ((Split-Path $f.TrimEnd('\') -Leaf).TrimEnd(':') + '.zip')
+            Zip-Dir $f $archive -Responsive
+            $f = $archive
+        }
+        $client.Timeout = [TimeSpan]::FromHours(1)
+        $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $script:Token)
+        $stream = [IO.File]::OpenRead($f)
+        $content = [Net.Http.StreamContent]::new($stream)
+        $content.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+        $uri = "$RELAY/a/file?name=" + [Uri]::EscapeDataString((Split-Path $f -Leaf))
+        $response = Wait-FileOperation ($client.PostAsync($uri, $content))
+        [void]$response.EnsureSuccessStatusCode()
+        $d = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+    } finally {
+        $client.Dispose()
+        if ($response) { $response.Dispose() }
+        if ($content) { $content.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($archive) {
+            [IO.File]::Delete($archive)
+            [IO.Directory]::Delete($folder)
+        }
+    }
     @{ text = "$($d.url)  ($($d.size) bytes, link valid 24 h)" }
 }
 function Do-WriteFile($a) {
@@ -2297,9 +2337,41 @@ function Do-PushFile($a) {   # operator -> this PC: a relay link from the viewer
     }finally{if(Test-Path -LiteralPath $part){Remove-Item -LiteralPath $part -Force}}
     @{ text = "saved $dest ($([F__BUILD__.Fs]::Human($n)))";path=$dest;bytes=$n }
 }
-function Zip-Dir($src, $dest) {
+function Zip-Dir($src, $dest, [switch]$Responsive) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+    if ($Responsive) {
+        Add-Type -AssemblyName System.IO.Compression
+        $zip = [IO.Compression.ZipFile]::Open($dest, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $stack = New-Object 'System.Collections.Generic.Stack[string]'
+            $stack.Push($src)
+            $prefix = [IO.DirectoryInfo]::new($src).Name
+            $last = [Diagnostics.Stopwatch]::StartNew()
+            while ($stack.Count) {
+                $folder = $stack.Pop()
+                foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($folder)) {
+                    if ($last.ElapsedMilliseconds -gt 200) { Pump-Light; $last.Restart() }
+                    $attr = [IO.File]::GetAttributes($entry)
+                    if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Archive contains a link. Select a folder without links.' }
+                    if ($entry -eq $dest) { throw 'The archive destination is inside the selected folder.' }
+                    $name = $prefix + '/' + $entry.Substring($src.Length).TrimStart('\').Replace('\','/')
+                    if ($attr -band [IO.FileAttributes]::Directory) {
+                        [void]$zip.CreateEntry($name + '/')
+                        $stack.Push($entry)
+                    } else {
+                        $reader = [IO.File]::OpenRead($entry)
+                        try {
+                            $writer = $zip.CreateEntry($name).Open()
+                            try { [void](Wait-FileOperation ($reader.CopyToAsync($writer))) }
+                            finally { $writer.Dispose() }
+                        } finally { $reader.Dispose() }
+                    }
+                }
+            }
+        } finally { $zip.Dispose() }
+        return
+    }
     [IO.Compression.ZipFile]::CreateFromDirectory($src, $dest, [IO.Compression.CompressionLevel]::Optimal, $true)
 }
 

@@ -39,7 +39,7 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
   const send = (res, code, obj) => { res.setHeader('cache-control', 'no-store'); return d.json(res, code, obj); };
   const asset = (res, name, type) => { try { res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache' }); res.end(fs.readFileSync(path.join(d.here, name))); } catch { d.text(res, 404, 'not found'); } };
   const assetVersion = (name) => crypto.createHash('sha256').update(fs.readFileSync(path.join(d.here, name))).digest('hex').slice(0, 12);
-  const page = `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=color-scheme content=dark><meta name=robots content=noindex><link rel=icon type=image/svg+xml href=/logo.svg><title>HelperMCP admin</title><link rel=stylesheet href="/admin/assets/admin.css?v=${assetVersion('admin.css')}"><div id=app></div><script src="/admin/assets/admin.js?v=${assetVersion('admin.js')}"></script></html>`;
+  const page = `<!doctype html><html lang=ru><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=color-scheme content=dark><meta name=robots content=noindex><link rel=icon type=image/svg+xml href=/logo.svg><title>HelperMCP admin</title><link rel=stylesheet href="/admin/assets/admin.css?v=${assetVersion('admin.css')}"><div id=app></div><script src="/admin/assets/admin.js?v=${assetVersion('admin.js')}"></script></html>`;
 
   return async function handle(req, res, url) {
     const p = url.pathname;
@@ -78,6 +78,11 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
     const now = Date.now();
     if (api === 'logout' && req.method === 'POST') { logins.delete(sha(cookieOf(req))); res.setHeader('set-cookie', 'hm_admin=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0'); send(res, 200, {}); return true; }
     if (api === 'status') { send(res, 200, d.status()); return true; }
+    if (api === 'events') {
+      send(res, 200, d.events(Math.min(60, Math.max(1, Number(url.searchParams.get('days')) || 7))));
+      return true;
+    }
+    if (api === 'transfers') { send(res, 200, d.transfers()); return true; }
     if (api === 'sessions') {
       const rows = new Map([...d.endedDevices, ...d.sessions]);
       send(res, 200, [...rows].map(([code, s]) => ({
@@ -85,6 +90,9 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
         online: !s.ended && d.isOnline(s), access: s.ended ? 'required' : d.hasAccess(s) ? 'active' : s.accessRequest ? 'pending' : 'required', paused: !!s.paused, taken: !!(s.takeover && now - s.takeover < 300_000),
         launch_preferences: d.launchPreferences(s.info?.launch_preferences),
         last_seen_s: d.contactAge(s), created: s.created, ip: s.ip, running: s.pending?.size || 0, queued: s.queue?.length || 0, note: s.note || '', color: s.lookForce || s.lookColor || '', ...d.effLook(s),
+        tasks: [...(s.pending?.values() || [])].map(p => ({
+          tool: p.tool, started: p.t0, queued: !p.dispatched
+        })),
         recent: (s.log || []).slice(-6).map((l) => ({ ago_s: Math.round((now - l.t) / 1000), tool: l.tool, args: l.args })),
       })).sort((a, b) => Number(b.online) - Number(a.online) || (a.last_seen_s ?? Infinity) - (b.last_seen_s ?? Infinity))); return true;
     }

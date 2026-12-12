@@ -4,7 +4,9 @@
 
 # HelperMCP
 
-**Your AI fixes a friend's computer or phone, while they watch.**
+**Self-hosted remote support for Windows, Linux and Android with a browser console and MCP integration.**
+
+[Admin guide](#admin-panel) · [File transfers](#file-transfers) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 [![MCP](https://img.shields.io/badge/MCP-streamable%20HTTP-38ff7a?labelColor=020a06)](#quick-start)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-38ff7a?labelColor=020a06)](#what-your-friend-sees)
@@ -73,11 +75,9 @@ They open it, run the line for their system and send you the code. Tell your AI:
 | Linux / macOS | `python3 <(curl -fsSL https://your.server/p)` |
 | Android 11+ | a small app, the link page has a QR code |
 
-- **Nothing is installed.** The PC agent runs from memory and is gone when the window closes.
-- **Everything is visible.** A glowing screen edge, a label with the current step, the AI's own smooth pointer.
-- **They stay in charge.** By default every action asks `Y / A(lways) / N`. On Windows, **Esc** opens the Helper menu, where they can end the session.
-- **Kept sessions reconnect.** After internet loss, VPN changes or reboot, the agent retries with the saved code when a working route is available.
-- **Detach to the notification area on Windows.** In the Helper console, press Esc and choose **Detach to notification area**. The Helper launcher can close once the icon is ready. Right-click the icon and choose **End Helper session** to stop the agent. Modes 1 and 2 require a new local approval after the handoff. In mode 1, individual requests appear in a dialog while detached. Detach applies to the current run. The separate autostart setting controls the next logon.
+- **Access is separate from connectivity.** An online device may still need local approval. Confirm mode asks for individual sensitive actions. Auto mode runs actions after access has been granted. Unattended mode is intended only for explicitly authorized devices.
+- **Windows lifecycle.** Esc opens the local menu. Moving to the notification area leaves the agent running. Use End session to stop it. A saved code and sign-in startup are separate settings. Reconnecting depends on the network and the current access grant.
+- **Appearance.** Glow, sounds, banner, timer, pointer and animation start off. Personalize one device from its settings drawer or change the defaults for all devices.
 
 ## The live view: System and Files
 
@@ -92,7 +92,7 @@ On a control link the top bar has **System** and **Files**. System: every proces
 - **Self-checks:** every click and keystroke reports what changed on screen, or a loud *NO CHANGE*, so it stops instead of typing into the wrong window.
 - **A plan with stages:** each step has its own colour, shown on the friend's screen and in your live view.
 - **Other MCP servers on their PC:** a real visible browser (`playwright`), Blender, anything; missing Node / uv are fetched on the fly.
-- **Long jobs:** installs and renders don't time out, the AI collects the result later.
+- **Long jobs:** a wait can expire while a job is still running. Check the existing job before starting it again.
 
 The AI opens a **live view** for you right away: a view-only link to share and a control link to click, type and take over, then hand back.
 
@@ -100,13 +100,26 @@ The AI opens a **live view** for you right away: a view-only link to share and a
 
 `https://your-server/admin` lists every connected session (device, state, mode, last seen, IP, what the AI did last), opens any of them in the live viewer with the control link, ends a session, changes the glow colour and the task text, and shows the action report. The install script prints the link, the login and a generated password **once** (the password is stored only as a scrypt hash); `helpermcp admin` shows the link and login again, `helpermcp admin reset` makes a new password.
 
-**All devices** changes Glow or Sound for existing devices and future sessions. Each device row has its own Glow and Sound switches; a local change affects only that device. Offline devices receive their saved setting when they reconnect. **Disconnect** closes that viewer's stream, cancels its queued input and gives control back immediately; another open viewer stays connected. Reconnect opens a fresh viewer connection.
+The Russian console opens on **Устройства**. Search by name, code, operating system or IP. Favorites are local to the current browser. Use the sliders beside a device for appearance and session settings. Global changes under **Настройки** require confirmation. **Завершить сеанс** ends the session. **Забыть** also removes the saved device. Stopping a viewer closes that view only.
+
+**Обзор** summarizes availability. **Сеансы** excludes ended sessions. **Задачи** shows pending operations and their age. **Передачи** tracks the incoming leg at the relay. **Журнал** filters the latest 500 events in the selected period and retains the aggregate report. **Аккаунт** changes the password.
 
 Saved sessions stay offline after a relay restart until the PC contacts it again; their last-contact time is retained. Legacy records without a measured contact display unknown until the next connection. Closing a kept Helper window preserves the code for a later restart. Direct viewer clicks, pointer movement, wheel, text and shortcuts skip AI focus restoration and screenshot-comparison delays; AI tool calls retain their normal visual checks.
 
 Updated Windows agents in auto/unattended mode support live held dragging. A separate local pointer worker owns a three-second lease: it releases the button without relay access when keepalives stop, and also releases when its parent exits. Disconnect, handback, focus loss and pointer cancellation request release immediately. Stale sequences cannot restart a cancelled gesture. Old agents, confirm mode, or a failed/slow live-pointer path retain completed dragging. Button transitions are audited; intermediate pointer samples and keepalives do not fill the action log.
 
 It is hardened: cookie sessions (HttpOnly, SameSite=Strict, Secure over HTTPS, 30 min idle / 8 h absolute), a CSRF header on every change plus an Origin check, five wrong passwords lock the address for 15 minutes (the same work is done for a wrong login as for a wrong password), a strict CSP that allows scripts only from the server itself, no operator key anywhere in the page, every admin action in the action log. Put the server behind a domain with HTTPS (`helpermcp domain <name>`) before using it over the internet; `ADMIN_DISABLE=1` switches the panel off.
+
+## File transfers
+
+Only the operator can initiate a transfer. Device uploads require an outstanding request for that session. The relay temporarily stages encrypted files on disk. A successful upload to the relay is only the first step. Check delivery in the action log.
+
+| Configuration | Per file | Shared temporary storage |
+| --- | ---: | ---: |
+| Standard defaults | 1 GiB | No configured cap |
+| compose.nix.yml | 5 GiB | 8 GiB |
+
+The variables `MAX_FILE_MB` and `MAX_FILE_SPOOL_MB` count MiB. The reverse proxy may impose a smaller request limit. Completed operator uploads release their temporary copy after delivery or failure. Requested device downloads expire after 24 hours or when the session is removed.
 
 ## A link that holds
 
@@ -214,4 +227,6 @@ helpermcp link                # ссылка для друга
 
 **Остальное:** `helpermcp help` — все команды, `helpermcp` — панель, `helpermcp domain help.example.com` — добавить домен потом, `helpermcp config` — сменить домен / IP / порт, `helpermcp key` — новый ключ, `helpermcp update` — обновиться.
 
-**Друг всё видит и всё решает:** доступны светящаяся рамка, плашка с текущим шагом и курсор ИИ. Каждое действие по умолчанию спрашивает `Y / A / N`. На Windows **Esc** открывает меню Helper, где можно завершить сеанс. На Android используется небольшое приложение (QR-код на странице ссылки). Сессия переживает обрыв интернета, смену VPN и перезагрузку.
+**Панель управления** открывается по адресу `/admin`. На странице «Устройства» доступны поиск, избранное и настройки каждого устройства. Статус «В сети» показывает связь с сервером. Разрешение на доступ отображается отдельно. При отказе пользователя прекратите запросы. В меню Windows клавиша Esc открывает настройки и завершение сеанса. Автозапуск при входе и работа в трее настраиваются отдельно.
+
+В разделе «Передачи» показана загрузка на сервер. Результат доставки проверяйте в журнале. В конфигурации `compose.nix.yml` лимит одного файла составляет 5 ГиБ, общее временное хранилище ограничено 8 ГиБ.

@@ -52,9 +52,14 @@ async function fakeAgent(host,pointer=0,realtime=0,options={}) {
     a.inputLoop=(async()=>{let buffer='';try{for await(const chunk of stream.body){buffer+=Buffer.from(chunk).toString();let n;while((n=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,n);buffer=buffer.slice(n+1);if(line)a.inputLines.push(line);}}}catch(e){if(!stopping)throw e;}})();}
   a.loop=(async()=>{while(!stopping){try{
     if(a.pausePolling){await sleep(20);continue;}
-    const r=await fetch(base+'/a/poll?w=0',{headers:{Authorization:'Bearer '+a.token},signal:a.abort.signal});
+    const r=await fetch(base+'/a/poll?w=0',{headers:{Authorization:'Bearer '+a.token},signal:AbortSignal.timeout(5000)});
     if(r.status===204){await sleep(50);continue;}if(!r.ok)break;
     const c=await r.json();commands.push({code:a.code,tool:c.tool,args:c.args,artwork:c.cursor_artwork});
+    if(c.tool==='push_file'){
+      const command=commands.at(-1), download=await fetch(c.args.url);
+      command.disposition=download.headers.get('content-disposition');
+      command.content=await download.text();
+    }
     if(c.tool==='press_key'&&a.holdPress)await a.holdPress;
     if(c.tool==='set_mode'&&a.holdMode)await a.holdMode;
     if(c.tool==='stream'){if(c.args.on){a.liveMon=c.args.mon;startStream(a);}else{a.upload?.end();a.upload=null;}}
@@ -218,7 +223,9 @@ try {
   const upload=await fetch(viewer+'/upload?drop=1&name='+encodeURIComponent('../Тестовый файл.txt'),{method:'POST',headers:CH,body:'private fixture content'});
   assert.equal(upload.status,200);
   const copied=commands.find(c=>c.tool==='push_file');assert.equal(copied.args.path,'~/Downloads/Helper Transfers/Тестовый файл.txt');assert.equal(copied.args.unique,true);
-  const uploaded=await fetch(copied.args.url);assert.equal(uploaded.status,200);assert.equal(await uploaded.text(),'private fixture content');assert.ok(uploaded.headers.get('content-disposition').includes("filename*=UTF-8''"),'Unicode filename lost or unsafe header');
+  assert.equal(copied.content,'private fixture content');
+  assert.ok(copied.disposition.includes("filename*=UTF-8''"),'Unicode filename lost or unsafe header');
+  assert.equal((await fetch(copied.args.url)).status,404,'viewer transfer retained its temporary file');
   assert.equal((await fetch(viewer+'/upload?drop=1&name=x',{method:'POST',body:'denied'})).status,403,'watch link uploaded a file');
   assert.equal(commands.filter(c=>c.tool==='start_process').length,0,'drop executed a file');
   assert.equal((await post(viewer+'/get',{path:'malicious-client.txt'},CH)).status,503,'remote client could send the operator browser to a local service');

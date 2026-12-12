@@ -196,7 +196,7 @@ window.updateQuality=q=>{
 setInterval(()=>{
  if(ended)return;
  const now=performance.now(),elapsed=Math.max(1,now-sampleAt);
- if(frames&&(!deviceWarning||dot.className!=='bad'))status(deviceWarning||L.live,deviceWarning?'bad':'on');
+ if(frames)status(deviceWarning||L.live,deviceWarning?'bad':'on');
  metrics.fps.textContent=(1000*frames/elapsed).toFixed(1)+' fps';
  metrics.rate.textContent=(bytes*8/elapsed/1000).toFixed(2)+(ru?' Мбит/с':' Mbps');
  metrics.res.textContent=paintSerial?cv.width+' × '+cv.height:'—';
@@ -241,9 +241,9 @@ function pick(v){
 addEventListener('keydown',e=>{if(e.target&&/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||e.ctrlKey||e.metaKey||e.altKey||(control&&e.target===cv))return;if(!/^[0-9]$/.test(e.key))return;
  const n=+e.key,ms=window.__mons||[];if(n===0)pick(-1);else if(n<=ms.length)pick(n-1)});
 function painted(codec){paintedAt=performance.now();paintSerial++;frames++;displayCodec=codec}
-function streamStall(now,started,lastData,firstPaint,lastPaint,continuous,hidden) {
+function streamStall(now,started,lastData,firstPaint,lastPaint,continuous,hidden,relayUnavailable=false) {
  if(!firstPaint)return now-started>=7000?(lastData===started?'no-packets':'initial-frame'):'';
- if(now-lastData>=22000)return 'no-packets';
+ if(now-lastData>=22000||(relayUnavailable&&now-lastData>=7000))return 'no-packets';
  if(continuous&&!hidden&&now-lastPaint>=7000)return now-lastData>=7000?'no-packets':'no-video-frame';
  if(!hidden&&now-lastPaint>=40000)return 'no-refresh';
  return '';
@@ -280,7 +280,7 @@ async function live(){
  const first=paintSerial,started=performance.now(),requestedVideo=!window.jpegOnly&&!noVideo&&'VideoDecoder' in window;
  let lastData=started,stall='';
  const watchdog=setInterval(()=>{
-   stall=streamStall(performance.now(),started,lastData,paintSerial>first,paintedAt,dec?.state==='configured'||renderPending>0,document.hidden);
+   stall=streamStall(performance.now(),started,lastData,paintSerial>first,paintedAt,dec?.state==='configured'||renderPending>0,document.hidden,window.relayUnavailable);
    if(stall)my.abort();
  },1000);
  try{const r=await fetch(base+'/live?codec='+(requestedVideo?'h264':'jpeg')+(mon?'&mon='+mon:''),{signal:my.signal});
@@ -312,10 +312,10 @@ async function live(){
   finally{clearTimeout(stop);phase.abort();noLive=false}
   continue
  } // retry video after startup, reconnect or an older agent's update
- const hadVideoFallback=noVideo,epoch=monitorEpoch;
+ const hadVideoFallback=noVideo,epoch=monitorEpoch,before=paintSerial;
  const ok=await live();if(ended)break;
  if(epoch!==monitorEpoch)continue;
- if(!ok&&noVideo===hadVideoFallback)noLive=true;
+ if(!ok&&noVideo===hadVideoFallback&&paintSerial===before)noLive=true;
  if(!gone){status(L.recover,'bad');await sleep(200)}
  }})();
 addEventListener('online',()=>{if(!ended)restartStream()});
@@ -336,6 +336,8 @@ async function info(){while(!ended){try{
  const started=performance.now(),pendingLog=readViewerInfo('/log').catch(()=>null);
  const s=await readViewerInfo('/state').catch(()=>null);
  if(ended)break;
+ window.relayUnavailable=!s;
+ if(!s&&performance.now()-paintedAt>=4000)status(L.recover,'bad');
  metrics.rtt.textContent=s?Math.round(performance.now()-started)+' ms':'—';
  metrics.viewers.textContent=s?.stream?.viewers??'—';
  $('health').textContent=!s?(ru?'Нет ответа от реле':'Relay unavailable'):s.stuck_s?(ru?'Агент не запрашивал команды, с — ':'No command poll for (s) ')+s.stuck_s:'';

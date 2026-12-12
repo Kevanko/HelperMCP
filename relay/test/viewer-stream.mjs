@@ -42,6 +42,8 @@ assert.equal(video.streamStall(8000,0,7999,true,100,true,false),'no-video-frame'
 assert.equal(video.streamStall(8000,0,0,false,0,false,false),'no-packets','a network loss was mistaken for an unsupported codec');
 assert.equal(video.streamStall(8000,0,500,true,100,true,false),'no-packets','an interrupted connection forced a codec downgrade');
 assert.equal(video.streamStall(8000,0,7999,true,100,false,false),'','a still JPEG desktop triggered recovery');
+assert.equal(video.streamStall(8000,0,500,true,100,false,false,true),'no-packets','failed relay probe and silent JPEG stream waited for a full refresh');
+assert.equal(video.streamStall(8000,0,7900,true,100,false,false,true),'','a slow state request interrupted a healthy stream');
 assert.equal(video.streamStall(23000,0,500,true,100,false,false),'no-packets');
 assert.equal(video.streamStall(42000,0,41999,true,100,false,false),'no-refresh','telemetry covered a frozen JPEG stream');
 const config=Buffer.from(JSON.stringify({codec:'avc1.42c01e',w:640,h:360,ox:0,oy:0,sc:1,mon:0,mons:[[0,0,640,360,1]]}));

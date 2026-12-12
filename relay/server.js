@@ -64,7 +64,11 @@ function writeState() {
   clearTimeout(saveTimer);
   saveTimer = null;
   const out = {
-    sessions: [...sessions].map(([code, s]) => ({ code, th: s.th, ip: s.ip, mode: s.mode, info: s.info, created: s.created, lastSeen: s.lastSeen, lastSeenKnown: s.lastSeenKnown !== false, persist: !!s.persist, keepMs: s.keepMs, paused: !!s.paused, note: s.note, lookForce: s.lookForce, ...Object.fromEntries(lookKeys.map((key) => [key, s[key]])), events: (s.events || []).slice(-30) })),
+    sessions: [...sessions].map(([code, s]) => ({ code, th: s.th, ip: s.ip, mode: s.mode, info: s.info,
+      // Never restore a grant from disk alone. The running agent must still hold local consent.
+      resumeCandidate: !!(s.persist && s.info.access_request && s.mode === 'auto' && !s.ending &&
+        (s.accessGranted === true || s.resumeCandidate === true)),
+      created: s.created, lastSeen: s.lastSeen, lastSeenKnown: s.lastSeenKnown !== false, persist: !!s.persist, keepMs: s.keepMs, paused: !!s.paused, note: s.note, lookForce: s.lookForce, ...Object.fromEntries(lookKeys.map((key) => [key, s[key]])), events: (s.events || []).slice(-30) })),
     viewers: [...viewers].map(([token, v]) => ({ token, code: v.code, exp: v.exp, ctl: v.ctl })),
     devices: [...devices].map(([dh, code]) => ({ dh, code })),
     endedDevices: [...endedDevices.values()],
@@ -522,6 +526,7 @@ function flush(s) {
 const ended = new Map();   // codes the user (or operator) ended: an agent that still tries to come back with one is told to stop (for an hour)
 const revokedTokens = new Set(); // operator-initiated End or Forget outlasts the temporary code cooldown
 function clearAccess(code, s, reason, keepViewers = false) {
+  s.resumeCandidate = false;
   s.accessGranted = false;
   s.accessEpoch = (s.accessEpoch || 0) + 1;
   s.viewerGeneration = null;
@@ -1149,7 +1154,7 @@ function launcherCmd(b) {
   return lines.join('\r\n') + '\r\n';
 }
 
-import { viewerPage } from './viewer-page.mjs';
+import { viewerPage, packetReader } from './viewer-page.mjs';
 
 const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer /i, '');
 const byToken = (req) => {
@@ -1238,6 +1243,9 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       const v = viewers.get(vw[1]);
       if (!v || v.exp < Date.now()) { viewers.delete(vw[1]); return text(res, 404, 'viewer link expired or invalid'); }
       const s = sessions.get(v.code);
+      // A saved viewer may retry read-only requests during the first poll after a relay restart.
+      if (s?.resumeCandidate && req.method === 'GET' && ['/state','/log','/live','/frame'].includes(vw[2]) &&
+          Date.now() - s.loadedAt < 30000) return json(res, 503, { error: 'Waiting for the device to reconnect.' });
       if (s && !hasAccess(s)) return json(res, 403, { error: 'Request access on the device first.' });
       if (!vw[2]) {
         const origin = new URL(baseUrl(req));
@@ -1286,6 +1294,12 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         const requested = url.searchParams.get('mon');
         const mon = /^\d$/.test(requested || '') ? Number(requested) : -1;
         const codec = url.searchParams.get('codec') === 'jpeg' ? 'jpeg' : 'h264';
+        // A tab can open the replacement before the proxy forwards its previous FIN.
+        if (client !== 'legacy') for (const old of s.live || []) {
+          if (old.viewer !== vw[1] || old.client !== client) continue;
+          s.live.delete(old);
+          old.res.end();
+        }
         if (s.live?.size) {
           if (mon !== s.liveMon || (codec === 'jpeg' && s.liveFormat === 'h264')) {
             return json(res, 409, { error: 'stream-conflict' });
@@ -1317,7 +1331,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         });
         return;
       }
-      if (vw[2] === '/state') return json(res, 200, { generation: s.viewerGeneration ??= crypto.randomUUID(), stream: { codec: liveCodec(s), viewers: s.live?.size || 0, video_viewers: [...(s.live || [])].filter(x => x.codec === 'h264').length }, look: { color: s.lookForce || s.lookColor || '', note: s.note || '', ...effLook(s) }, plan: s.plan || null, note: s.note || '', color: lookOf(s).color, online: isOnline(s), paused: !!s.paused, takeover: takenOver(s), os: s.info?.os || '', live_pointer: s.info?.viewer_pointer === 1 && s.mode !== 'confirm', live_keyboard: s.info?.viewer_keyboard === 1 && s.mode !== 'confirm', realtime_capable:s.info?.viewer_realtime===1,live_realtime:s.info?.viewer_realtime===1&&!!s.fastInput&&!s.paused });
+      if (vw[2] === '/state') return json(res, 200, { ...commandHealth(s), generation: s.viewerGeneration ??= crypto.randomUUID(), stream: { codec: liveCodec(s), viewers: s.live?.size || 0, video_viewers: [...(s.live || [])].filter(x => x.codec === 'h264').length }, look: { color: s.lookForce || s.lookColor || '', note: s.note || '', ...effLook(s) }, plan: s.plan || null, note: s.note || '', color: lookOf(s).color, online: isOnline(s), paused: !!s.paused, takeover: takenOver(s), os: s.info?.os || '', live_pointer: s.info?.viewer_pointer === 1 && s.mode !== 'confirm', live_keyboard: s.info?.viewer_keyboard === 1 && s.mode !== 'confirm', realtime_capable:s.info?.viewer_realtime===1,live_realtime:s.info?.viewer_realtime===1&&!!s.fastInput&&!s.paused });
       if (vw[2] === '/kill') {   // end a process from the System panel (control link only)
         if (req.method !== 'POST' || !v.ctl || !safeEq(req.headers['x-ctl'] || '', v.ctl)) return json(res, 403, { error: 'this link is view-only' });
         const b = JSON.parse((await body(req, 2000)) || '{}'), pid = Math.round(Number(b.pid));
@@ -1643,6 +1657,14 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         return json(res, 200, {});
       }
       if (p === '/a/poll' && req.method === 'GET') {
+        if (s.resumeCandidate && url.searchParams.get('w') !== '0') {
+          s.resumeCandidate = false;
+          if (s.persist && s.mode === 'auto' && s.info.access_request && !s.ending && !s.accessRequest &&
+              url.searchParams.get('resume_approval') === '1') {
+            s.accessGranted = true;
+            evPush(s, { t: Date.now(), type: 'access_granted', data: { source: 'confirmed_agent_resume' } });
+          }
+        }
         s.lastPoll = Date.now();   // the main loop asked for work: unlike the picture upload, this proves the agent can take commands
         if (url.searchParams.get('w') !== '0') s.expiredDispatch = null;
         if (url.searchParams.get('w') !== '0' && s.automatedDesktop && !s.pending.has(s.automatedDesktop)) s.automatedDesktop = null;
@@ -1659,16 +1681,12 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
       if (p === '/a/stream' && req.method === 'POST') {   // the live picture: one long upload, frames forwarded as they come
         if (!hasAccess(s) || s.ending) return json(res, 403, { error: 'Access required' });
         try { s.ingest?.destroy(); } catch { /* gone */ }
-        s.ingest = req; let buf = Buffer.alloc(0);
-        req.on('data', (chunk) => {
+        s.ingest = req;
+        const feed = packetReader(frame => liveFrame(code, s, frame), n => Buffer.allocUnsafe(n));
+        req.on('data', chunk => {
+          if (s.ingest !== req) return;
           s.lastSeen = Date.now();
-          buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-          while (buf.length >= 5) {
-            const n = buf.readUInt32BE(0);
-            if (n > 16_000_000) { req.destroy(); return; }
-            if (buf.length < 5 + n) break;
-            liveFrame(code, s, Buffer.from(buf.subarray(0, 5 + n))); buf = buf.subarray(5 + n);
-          }
+          try { feed(chunk); } catch { req.destroy(); }
         });
         req.on('error', () => {});
         req.on('close', () => { if (s.ingest === req) s.ingest = null; });
@@ -1762,6 +1780,7 @@ if (STATE_FILE && fs.existsSync(STATE_FILE)) {
       const resumed = Math.max(0,...(x.events || []).filter(e=>e.type==='resumed').map(e=>Number(e.t)||0));
       s.lastSeenKnown = x.lastSeenKnown !== false && Number(x.lastSeen)>0 && Number(x.lastSeen)>=resumed;
       s.awaitingReconnect = true; s.restoredAt = Date.now();
+      s.loadedAt = s.restoredAt;
       sessions.set(x.code, s);   // retained state is not proof of a live connection
     }
     for (const v of st.viewers || []) if (v.exp > Date.now()) viewers.set(v.token, { code: v.code, exp: v.exp, ctl: v.ctl });

@@ -761,7 +761,7 @@ namespace F__BUILD__ {
             if(Video&&!videoFailed&&fw%2==0&&fh%2==0){
               try{
                 if(key&&encoder!=null){if(encoder.ForceKeyFrame())key=false;else{encoder.Dispose();encoder=null;videoCodec=null;}}
-                if(encoder==null){encoder=new MfEncoder(fw,fh,30,1800000);key=false;}
+                if(encoder==null){encoder=new MfEncoder(fw,fh,30,Math.Min(3000000,Math.Max(1800000,fw*fh*3)));key=false;}
                 var encoding=DateTime.UtcNow;
                 foreach(var unit in encoder.EncodeRgb(ca)){
                   var codec=H264Codec(unit);if(codec!=null&&videoCodec!=codec){videoCodec=codec;
@@ -4264,10 +4264,15 @@ function Test-Ping($h) { try { (New-Object Net.NetworkInformation.Ping).Send($h,
 $NetToolsRx = '^(winws|winwear|zapret|goodbyedpi|happ|incy|koala|clash|mihomo|verge|v2ray|xray|sing-box|nekoray|nekobox|v2rayn|hiddify|openvpn|wireguard|wg|tailscale|zerotier|hamachi|nordvpn|expressvpn|protonvpn|warp-svc|cloudflared|amnezia|outline|shadowsocks|windscribe|surfshark|forticlient|vpnui|pangps|fiddler|charles|mitmproxy|wireshark|dumpcap|privoxy|proxifier|netmod|psiphon|lantern)'
 function Diagnose-Net {   # what exactly is wrong right now: adapters, route, gateway, internet, DNS, the relay itself
     $u = [Uri]$RELAY; $d = [ordered]@{}
-    try { $ad = @(Get-NetAdapter -ErrorAction Stop | Select-Object Name, Status, InterfaceDescription, LinkSpeed); $d.adapters = ($ad | ForEach-Object { "$($_.Name) [$($_.Status)] $($_.InterfaceDescription) $($_.LinkSpeed)" }) -join '; ' } catch { $ad = @(); $d.adapters = "unavailable: $_" }
-    $up = @($ad | Where-Object { $_.Status -eq 'Up' }); $d.links_up = @($up | ForEach-Object { $_.Name })
-    $d.vpn = @($up | Where-Object { $_.InterfaceDescription -match 'TAP|TUN|WireGuard|Wintun|VPN|Meta|Tailscale|ZeroTier|Hamachi|Cisco|Fortinet|NordLynx|Clash' } | ForEach-Object { $_.Name })
-    try { $d.gateway = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object RouteMetric | Select-Object -First 1).NextHop } catch { $d.gateway = $null }
+    # Keep CIM/WMI out of the reconnect loop. A failed provider can block for minutes.
+    try {
+        $ad = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.NetworkInterfaceType -ne 'Loopback' })
+        $d.adapters = ($ad | ForEach-Object { "$($_.Name) [$($_.OperationalStatus)] $($_.Description)" }) -join '; '
+    } catch { $ad = @(); $d.adapters = "unavailable: $_" }
+    $up = @($ad | Where-Object { $_.OperationalStatus -eq 'Up' }); $d.links_up = @($up | ForEach-Object { $_.Name })
+    $d.vpn = @($up | Where-Object { $_.Description -match 'TAP|TUN|WireGuard|Wintun|VPN|Meta|Tailscale|ZeroTier|Hamachi|Cisco|Fortinet|NordLynx|Clash' } | ForEach-Object { $_.Name })
+    # Sample an IPv4 gateway for diagnostics only. It need not own the active route.
+    try { $d.gateway = $up | ForEach-Object { $_.GetIPProperties().GatewayAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.Address.ToString() } | Select-Object -First 1 } catch { $d.gateway = $null }
     if ($d.gateway -and $d.gateway -ne '0.0.0.0') { $d.ping_gateway = Test-Ping $d.gateway } else { $d.ping_gateway = $null }
     $d.ping_internet = Test-Ping '1.1.1.1'
     try {
@@ -4759,7 +4764,13 @@ function Start-Helper {
             if ($script:Deferred.Count) { $cmd = $script:Deferred[0]; $script:Deferred.RemoveAt(0) }
             else {
                 $failed = $false; $resp = $null
-                try { $pollPath = if ($script:ParallelRuns.Count) { '/a/poll?short=1' } else { '/a/poll' }; $resp = Api $pollPath $null $script:Token 22 }
+                try {
+                    $pollPath = if ($script:ParallelRuns.Count) { '/a/poll?short=1' } else { '/a/poll' }
+                    if ($script:Mode -eq 'auto' -and $script:AccessApproved -and $script:ResumeApproval) {
+                        $pollPath += $(if ($script:ParallelRuns.Count) { '&resume_approval=1' } else { '?resume_approval=1' })
+                    }
+                    $resp = Api $pollPath $null $script:Token 22
+                }
                 catch {
                     if ([K__BUILD__.Keys]::Esc) { $script:EndRequested = $true; Write-Host ('  ' + (T 'сеанс завершён (Esc)' 'session ended (Esc)')) -ForegroundColor Yellow; return }
                     $sc = 0; try { $sc = [int]$_.Exception.Response.StatusCode } catch { }

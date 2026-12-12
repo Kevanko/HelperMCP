@@ -1,13 +1,38 @@
+// Both sides consume the same framed byte stream. Allocate once per frame,
+// even when the network splits a large keyframe into hundreds of chunks.
+export function packetReader(emit, allocate = n => new Uint8Array(n)) {
+ const header = new Uint8Array(5);
+ let packet = header, used = 0;
+ return chunk => {
+  for (let at = 0; at < chunk.length;) {
+   const count = Math.min(packet.length - used, chunk.length - at);
+   packet.set(chunk.subarray(at, at + count), used);
+   used += count; at += count;
+   if (used < packet.length) continue;
+   if (packet === header) {
+    const length = new DataView(header.buffer).getUint32(0);
+    if (length > 16000000) throw new RangeError('Oversized stream packet');
+    packet = allocate(length + 5);
+    packet.set(header);
+    if (length) continue;
+   }
+   const ready = packet;
+   packet = header; used = 0;
+   emit(ready);
+  }
+ };
+}
+
 export function viewerPage(s) {
   const who = s ? `${s.info.user}@${s.info.host}` : '';
   const android = s && /android/i.test(s.info?.os || '') ? 1 : 0;
   const esc = (x) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;');
   return `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=color-scheme content=dark><link rel=icon type=image/svg+xml href=/logo.svg><title>Remote screen ${esc(who)}</title>
 <style>
-:root{--bg:#020a06;--panel:#07140c;--panel2:#0a1d12;--line:#16482b;--line2:#2bb55a;--g:#38ff7a;--fg:#d6ffe4;--mut:#7fae8f;--warn:#ffd166;--hot:#ff8a1e;--st:#38ff7a;--kb:0px}
+:root{--bg:#0e1115;--panel:#161b21;--panel2:#202730;--line:#303944;--line2:#4f8271;--g:#57e69c;--fg:#edf3f7;--mut:#abb8c7;--warn:#ffd166;--hot:#ff927e;--st:var(--g);--kb:0px}
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.5 ui-monospace,"Cascadia Code","Cascadia Mono",Consolas,"SF Mono",Menlo,monospace}
-body:before{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(56,255,122,.03) 0 1px,transparent 1px 3px);z-index:9}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.5 "Segoe UI",system-ui,sans-serif}
+body{display:grid;grid-template-rows:auto auto minmax(0,1fr);padding-bottom:var(--kb)}
 button,select,input{font:inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:.3rem .65rem}
 button{cursor:pointer;transition:border-color .15s,box-shadow .15s}button:hover{border-color:var(--line2);box-shadow:0 0 12px rgba(56,255,122,.15)}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--g);outline-offset:1px}
@@ -18,10 +43,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 #main{display:grid;grid-template-columns:minmax(0,1fr) 300px;height:calc(100% - 44px - var(--kb))}
 #scr{position:relative;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:14px}
 #frame{position:relative;max-width:100%;max-height:100%;display:flex}
-#frame:before,#frame:after,#frame i:before,#frame i:after{content:"";position:absolute;width:22px;height:22px;border:2px solid var(--st);transition:border-color .6s}
-#frame:before{left:-8px;top:-8px;border-right:0;border-bottom:0}#frame:after{right:-8px;bottom:-8px;border-left:0;border-top:0}
-#frame i:before{right:-8px;top:-8px;border-left:0;border-bottom:0}#frame i:after{left:-8px;bottom:-8px;border-right:0;border-top:0}
-#cv{max-width:100%;max-height:calc(100vh - 44px - var(--kb) - 28px);background:#000;box-shadow:0 0 0 1px var(--line),0 0 40px rgba(0,0,0,.6);display:block}
+#cv{max-width:100%;max-height:100cqh;background:#000;display:block;box-shadow:0 0 0 1px var(--line)}
 #cv{transition:none}#cv.pan{cursor:grab}#zr{padding:.3rem .55rem}#cv.ctl{cursor:crosshair;box-shadow:0 0 0 2px var(--warn),0 0 30px rgba(255,209,102,.18)}
 #cv:focus-visible{outline:2px solid var(--fg);outline-offset:4px}
 #tag{position:absolute;left:14px;top:12px;color:var(--warn);background:rgba(2,10,6,.85);border:1px solid var(--warn);border-radius:4px;padding:.1rem .5rem;display:none}
@@ -51,19 +73,46 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 #log div{padding:1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#log b{color:var(--g);font-weight:500}#log i{color:#3f6b50;font-style:normal}#log div:before{content:"$ ";color:#3f6b50}
 #kb{position:fixed;left:0;right:0;bottom:0;display:none;gap:.35rem;padding:.5rem .7rem;background:var(--panel2);border-top:1px solid var(--warn);align-items:center;flex-wrap:wrap}
 #kb label{color:var(--warn)}#kb input{flex:1;min-width:10rem;background:#010603;border-color:var(--line2)}
-@media(max-width:820px){#main{display:block;height:auto}#scr{height:60vh}#cv{max-height:calc(60vh - 28px)}#side{border-left:0;border-top:1px solid var(--line)}#log{max-height:30vh}#who{display:none}}
+#top,#tools{display:flex;align-items:center;padding:8px 14px;gap:8px;height:auto;min-width:0;background:var(--panel);border-bottom:1px solid var(--line)}
+#top{flex-wrap:wrap}#tools{background:#12171d}
+#st{white-space:normal;overflow-wrap:anywhere}#dot.bad+#st,#disc,#health{color:var(--hot)}
+#who{color:var(--fg);font-weight:600}button,select{min-height:32px;border-radius:7px;white-space:nowrap}
+#mons{overflow:auto;flex:1;min-width:0;gap:6px}
+#mons button{flex-direction:row;gap:8px;padding:5px 10px;font-size:12px;color:var(--mut);background:transparent}
+#mons button.on,#details[aria-expanded=true]{background:#15352b;color:var(--g);border-color:#326950;box-shadow:none}
+#mons button u{border-radius:2px}#mons button:first-child>u{border:0}
+#main{height:auto;min-height:0;grid-template-columns:minmax(0,1fr) 316px}
+#main.fold{grid-template-columns:1fr}#main.fold #side{display:none}
+#scr{container-type:size;overflow:hidden;padding:10px;background:#090c10}
+#side{overflow:auto;min-width:0}#side>*{flex-shrink:0}
+#side h2{color:var(--fg);font-size:13px;padding-top:14px}
+#stats{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;padding:0 14px 14px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+#stats span{color:var(--mut);font-size:12px}#stats strong{display:block;color:var(--fg);font-size:15px;font-weight:600}
+#stats span:first-child strong{color:var(--g)}
+#health{padding:0 14px;overflow-wrap:anywhere}
+#log{min-height:86px}#log i{color:var(--mut)}#log div:before{content:none}
+#note{overflow-wrap:anywhere}#sp div{grid-template-columns:44px 54px 1fr auto}
+@media(max-width:850px){
+ #main{position:relative;grid-template-columns:1fr}
+ #side{position:absolute;inset:0 0 0 auto;width:min(316px,95vw);z-index:2;box-shadow:-10px 0 32px #0005}
+ #who{display:none}#st{margin-right:auto}#tools,#top{padding:6px;gap:5px}
+ button,select{padding:4px 7px;font-size:12px}#scr{padding:3px}
+ #tools{flex-wrap:wrap}#mons{flex-basis:100%}#mons button{padding:5px 7px}#mons button:not(:first-child) u{display:none}
+}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 <div id=top><span id=dot></span><span id=st>…</span><span id=who>${esc(who)}</span>
-<div id=mons></div>
+
 <button id=zr title="Reset zoom" style="display:none">Fit</button><button id=fs title="Full screen">⛶</button><button id=ctl hidden></button><button id=disc></button></div>
+<div id=tools><div id=mons></div><select id=quality aria-label="Video codec"><option value=auto>Auto</option><option value=jpeg>JPEG</option></select><button id=details aria-controls=side></button></div>
 <div id=main><div id=scr><div id=frame><i></i><canvas id=cv tabindex=0 aria-label="Remote screen" width=16 height=9></canvas></div><div id=tag></div></div>
-<aside id=side><h2 id=hNote></h2><div id=note></div><h2 id=hPlan hidden></h2><ol id=plan></ol>
+<aside id=side><h2 id=streamTitle></h2><div id=health role=status></div><div id=stats></div><h2 id=hNote></h2><div id=note></div><h2 id=hPlan hidden></h2><ol id=plan></ol>
 <section id=sys hidden><h2 id=hSys style="padding-left:0"></h2><div id=sg></div><div class=bar><i id=bc></i></div><div class=bar><i id=bm></i></div><div id=sp></div></section>
-<div id=log></div></aside></div>
+<h2 id=activity></h2><div id=log></div></aside></div>
 <div id=kb><label for=txt>$</label><input id=txt autocomplete=off><button id=send></button><button data-k=enter>Enter</button><button data-k=backspace>&#9003;</button><button data-k=tab>Tab</button><button data-k=esc>Esc</button><button data-k=left>&larr;</button><button data-k=up>&uarr;</button><button data-k=down>&darr;</button><button data-k=right>&rarr;</button>${android ? '<button data-k=back>Back</button><button data-k=home>Home</button><button data-k=recents>Recents</button>' : ''}</div>
 <script>
-const ru=(navigator.language||'').startsWith('ru'),L=ru?{live:'в эфире',wait:'жду кадр…',recover:'восстанавливаю трансляцию…',expired:'доступ завершён · откройте новую ссылку просмотра',end:'сеанс завершён',off:'устройство не на связи',paused:'пауза на устройстве',take:'Управлять самому',give:'Вернуть помощнику',tag:'управляете вы, помощник ждёт',send:'Ввести',ph:'текст: Enter — ввести и нажать Enter',note:'Что делает помощник',noNote:'помощник ещё ничего не написал',plan:'План',over:'вы управляете'}:{live:'live',wait:'waiting for a frame…',recover:'reconnecting the stream…',expired:'access ended · open a new viewer link',end:'session ended',off:'device offline',paused:'paused on the device',take:'Take control',give:'Give back to the helper',tag:'you are driving, the helper waits',send:'Type',ph:'text: Enter types it and presses Enter',note:'What the helper is doing',noNote:'nothing from the helper yet',plan:'Plan',over:'you are driving'};
+${packetReader}
+const ru=(navigator.language||'').startsWith('ru'),L=ru?{live:'в эфире',wait:'жду кадр…',recover:'восстанавливаю трансляцию…',expired:'доступ завершён · откройте новую ссылку просмотра',end:'сеанс завершён',off:'устройство не на связи',paused:'пауза на устройстве',take:'Управлять самому',give:'Вернуть агенту',tag:'управляете вы, агент ждёт',send:'Ввести',ph:'текст: Enter — ввести и нажать Enter',note:'Сообщение агента',noNote:'Пока нет сообщений',plan:'План',over:'вы управляете'}:{live:'live',wait:'waiting for a frame…',recover:'reconnecting the stream…',expired:'access ended · open a new viewer link',end:'session ended',off:'device offline',paused:'paused on the device',take:'Take control',give:'Give back to the helper',tag:'you are driving, the helper waits',send:'Type',ph:'text: Enter types it and presses Enter',note:'What the helper is doing',noNote:'nothing from the helper yet',plan:'Plan',over:'you are driving'};
 const $=id=>document.getElementById(id),dot=$('dot'),st=$('st'),cv=$('cv'),g=cv.getContext('2d'),log=$('log'),kb=$('kb'),txt=$('txt');
 $('hNote').textContent=L.note;$('note').dataset.empty=L.noNote;$('hPlan').textContent=L.plan;
 const base=location.pathname.split('/').slice(0,3).join('/');   // /v/<token>: the link has no trailing slash, so a relative URL would resolve to /v/frame
@@ -96,7 +145,7 @@ async function fetchFrame(my,phase){
   });
   if(!ended&&!request.signal.aborted&&epoch===monitorEpoch&&my>shown){shown=my;if(cv.width!==bmp.width||cv.height!==bmp.height){cv.width=bmp.width;cv.height=bmp.height}g.drawImage(bmp,0,0);
    snapshotHash=r.headers.get('x-frame-hash')||'';
-   meta={ox:+r.headers.get('x-ox')||0,oy:+r.headers.get('x-oy')||0,sc:+r.headers.get('x-sc')||1};status(L.live+'  '+Math.round(b.size/1024)+' KB','on')}
+   meta={ox:+r.headers.get('x-ox')||0,oy:+r.headers.get('x-oy')||0,sc:+r.headers.get('x-sc')||1};bytes+=b.size;painted('JPEG · HTTP');status(L.live,'on')}
  }
  else{let m='';try{m=(await r.json()).error||''}catch(_){}status(/offline|away|reboot/i.test(m)?L.off:/PAUSED/.test(m)?L.paused:L.wait,'bad');await new Promise(x=>setTimeout(x,1200))}}
  catch(e){if(!ended&&!phase.aborted){status(L.recover,'bad');await sleep(500)}}
@@ -120,7 +169,41 @@ function queuePicture(draw,full){
  chain=chain.then(async()=>{if(!ended&&epoch===renderEpoch)await draw(()=>!ended&&epoch===renderEpoch)}).catch(()=>{}).finally(()=>{if(epoch===renderEpoch)renderPending--});
 }
 const sleep=ms=>new Promise(x=>setTimeout(x,ms)),td=new TextDecoder();
-setInterval(()=>{if(!ended&&paintSerial&&!noLive&&(frames||dot.className==='on'))status(L.live+'  '+displayCodec+'  '+frames+' fps  '+Math.round(bytes/1024)+' KB/s','on');frames=0;bytes=0},1000);   // 0 fps when a JPEG desktop is still
+document.documentElement.lang=ru?'ru':'en';
+$('streamTitle').textContent=ru?'Трансляция':'Stream';
+$('activity').textContent=ru?'Журнал':'Activity';
+$('fs').title=ru?'На весь экран':'Full screen';
+$('quality').options[0].textContent=ru?'Авто':'Auto';
+$('quality').title=ru?'Авто — H.264 при поддержке браузером. JPEG — для статичного экрана.':'Auto prefers H.264. JPEG suits static screens.';
+$('quality').onchange=()=>{window.jpegOnly=$('quality').value==='jpeg';restartStream()};
+$('details').textContent=ru?'Статистика':'Statistics';
+function fold(closed){$('main').classList.toggle('fold',closed);$('details').setAttribute('aria-expanded',String(!closed))}
+const compact=matchMedia('(max-width:850px)');
+fold(compact.matches);
+compact.addEventListener('change',e=>fold(e.matches));
+$('details').onclick=()=>fold(!$('main').classList.contains('fold'));
+const metrics={};
+for(const [id,en,label] of [['fps','Displayed','Отрисовка'],['rate','Bitrate','Битрейт'],['res','Frame','Кадр'],['format','Codec','Кодек'],['capture','Capture','Захват'],['sent','Sent','Отправка'],['rtt','Relay RTT','Отклик реле'],['viewers','Viewers','Зрителей']]){
+ const cell=document.createElement('span'),value=document.createElement('strong');
+ cell.textContent=ru?label:en;value.textContent='—';cell.append(value);$('stats').append(cell);metrics[id]=value;
+}
+let sampleAt=performance.now(),qualityAt=0,deviceWarning='';
+window.updateQuality=q=>{
+ qualityAt=performance.now();
+ metrics.capture.textContent=q.capture_fps.toFixed(1)+' fps';
+ metrics.sent.textContent=q.sent_fps.toFixed(1)+' fps';
+};
+setInterval(()=>{
+ if(ended)return;
+ const now=performance.now(),elapsed=Math.max(1,now-sampleAt);
+ if(frames&&(!deviceWarning||dot.className!=='bad'))status(deviceWarning||L.live,deviceWarning?'bad':'on');
+ metrics.fps.textContent=(1000*frames/elapsed).toFixed(1)+' fps';
+ metrics.rate.textContent=(bytes*8/elapsed/1000).toFixed(2)+(ru?' Мбит/с':' Mbps');
+ metrics.res.textContent=paintSerial?cv.width+' × '+cv.height:'—';
+ metrics.format.textContent=displayCodec||'—';
+ if(now-qualityAt>10000)metrics.capture.textContent=metrics.sent.textContent='—';
+ sampleAt=now;frames=0;bytes=0;
+},1000);
 const jpeg=b=>createImageBitmap(new Blob([b],{type:'image/jpeg'}));
 function size(w,h){if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}}
 const fmtB=n=>n>=1073741824?(n/1073741824).toFixed(1)+'G':n>=1048576?Math.round(n/1048576)+'M':Math.round(n/1024)+'K';
@@ -138,13 +221,23 @@ function sysPanel(j){$('sys').hidden=false;$('hSys').textContent=ru?'Систе�
   sp.append(d)}}
 let mapKey='';
 function monMap(ms,cur){const k=JSON.stringify(ms)+cur;if(k===mapKey)return;mapKey=k;const box=$('mons');box.textContent='';
- const mk=(v,label,el)=>{const b=document.createElement('button');b.className=String(v)===String(cur)?'on':'';b.title=label;b.append(el);const t=document.createElement('span');t.textContent=label;b.append(t);b.onclick=()=>pick(v);box.append(b)};
+ const mk=(v,label,el)=>{const b=document.createElement('button');b.className=String(v)===String(cur)?'on':'';b.title=label+' · '+(v+1);b.setAttribute('aria-pressed',String(!!b.className));b.append(el);const t=document.createElement('span');t.textContent=label;b.append(t);b.onclick=()=>pick(v);box.append(b);if(b.className)box.scrollLeft=Math.max(0,b.offsetLeft+b.offsetWidth-box.clientWidth)};
  const minx=Math.min(...ms.map(x=>x[0])),miny=Math.min(...ms.map(x=>x[1])),W=Math.max(...ms.map(x=>x[0]+x[2]))-minx,H=Math.max(...ms.map(x=>x[1]+x[3]))-miny,s=34/Math.max(W,H*1.6);
  const all=document.createElement('u');all.style.cssText='position:relative;width:'+Math.round(W*s)+'px;height:'+Math.round(H*s)+'px';
  ms.forEach(x=>{const u=document.createElement('u');u.style.cssText='position:absolute;left:'+Math.round((x[0]-minx)*s)+'px;top:'+Math.round((x[1]-miny)*s)+'px;width:'+Math.max(4,Math.round(x[2]*s))+'px;height:'+Math.max(4,Math.round(x[3]*s))+'px';all.append(u)});
- mk(-1,ru?'все':'all',all);
+ mk(-1,ru?'Все':'All',all);
  ms.forEach((x,i)=>{const u=document.createElement('u');u.style.cssText='width:'+Math.max(10,Math.round(x[2]*s*1.6))+'px;height:'+Math.max(7,Math.round(x[3]*s*1.6))+'px';mk(i,(i+1)+' '+x[2]+'\u00d7'+x[3]+(x[4]?'\u2605':''),u)})}
-function pick(v){mon=v<0?'':String(v);monitorEpoch++;snapshotHash='';if(abort)abort.abort()}
+function restartStream(){
+ monitorEpoch++;snapshotHash='';frames=bytes=0;sampleAt=performance.now();
+ noLive=false;noVideo=false;resetPictures();
+ if(abort)abort.abort();
+ status(L.wait,'');
+}
+function pick(v){
+ const next=v<0?'':String(v);if(next===mon)return;
+ mon=next;zoom=1;tx=ty=0;applyZoom();
+ restartStream();
+}
 addEventListener('keydown',e=>{if(e.target&&/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||e.ctrlKey||e.metaKey||e.altKey||(control&&e.target===cv))return;if(!/^[0-9]$/.test(e.key))return;
  const n=+e.key,ms=window.__mons||[];if(n===0)pick(-1);else if(n<=ms.length)pick(n-1)});
 function painted(codec){paintedAt=performance.now();paintSerial++;frames++;displayCodec=codec}
@@ -160,6 +253,7 @@ function handle(ty,p){if(ended)return;const dv=new DataView(p.buffer,p.byteOffse
  if(ty==='Q'&&p.length<=2048){try{
   const q=JSON.parse(td.decode(p)),numeric=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
   if([q.capture_fps,q.sent_fps,q.capture_ms,q.prepare_ms,q.encode_write_ms].every(numeric)){
+   window.updateQuality?.(q);
    st.title=(ru?'Захват':'Capture')+' '+q.capture_fps.toFixed(1)+' fps · '+(ru?'отправлено':'sent')+' '+q.sent_fps.toFixed(1)+' fps · '+q.capture_ms.toFixed(1)+' / '+q.prepare_ms.toFixed(1)+' / '+q.encode_write_ms.toFixed(1)+' ms';
   }
  }catch(_){}return}
@@ -183,7 +277,7 @@ let noVideo=false,videoWaitKey=true;
 async function live(){
  streamConflict=false;
  const my=new AbortController();abort=my;
- const first=paintSerial,started=performance.now(),requestedVideo=!noVideo&&'VideoDecoder' in window;
+ const first=paintSerial,started=performance.now(),requestedVideo=!window.jpegOnly&&!noVideo&&'VideoDecoder' in window;
  let lastData=started,stall='';
  const watchdog=setInterval(()=>{
    stall=streamStall(performance.now(),started,lastData,paintSerial>first,paintedAt,dec?.state==='configured'||renderPending>0,document.hidden);
@@ -193,12 +287,13 @@ async function live(){
   if(accessEnded(r))return true;
   if(r.status===409){const refusal=await r.json().catch(()=>({}));streamConflict=refusal.error==='stream-conflict'}
   if(!r.ok||!r.body)return false;
-  const rd=r.body.getReader();let buf=new Uint8Array(0);
-  for(;;){const x=await rd.read();if(x.done)break;bytes+=x.value.length;
-   const nb=new Uint8Array(buf.length+x.value.length);nb.set(buf);nb.set(x.value,buf.length);buf=nb;
-   while(buf.length>=5){const n=new DataView(buf.buffer,buf.byteOffset).getUint32(0);if(n>16000000){my.abort();break}if(buf.length<5+n)break;
-    const ty=String.fromCharCode(buf[4]),pl=buf.slice(5,5+n);buf=buf.subarray(5+n);
-    if(ty!=='P')lastData=performance.now();handle(ty,pl)}}
+  const rd=r.body.getReader(),feed=packetReader(packet=>{
+   if(my.signal.aborted)return;
+   const ty=String.fromCharCode(packet[4]);
+   if(ty!=='P')lastData=performance.now();
+   handle(ty,packet.subarray(5));
+  });
+  for(;;){const x=await rd.read();if(x.done||my.signal.aborted)break;bytes+=x.value.length;feed(x.value)}
  }catch(e){}finally{
    clearInterval(watchdog);
    my.abort();
@@ -217,12 +312,16 @@ async function live(){
   finally{clearTimeout(stop);phase.abort();noLive=false}
   continue
  } // retry video after startup, reconnect or an older agent's update
- const hadVideoFallback=noVideo;
+ const hadVideoFallback=noVideo,epoch=monitorEpoch;
  const ok=await live();if(ended)break;
+ if(epoch!==monitorEpoch)continue;
  if(!ok&&noVideo===hadVideoFallback)noLive=true;
  if(!gone){status(L.recover,'bad');await sleep(200)}
  }})();
-addEventListener('online',()=>{if(!ended){noVideo=false;if(abort)abort.abort()}});
+addEventListener('online',()=>{if(!ended)restartStream()});
+document.addEventListener('visibilitychange',()=>{
+ if(!ended&&!document.hidden&&performance.now()-paintedAt>7000)restartStream();
+});
 const esc=x=>String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
 let viewerGeneration;
 async function readViewerInfo(path){
@@ -234,20 +333,28 @@ async function readViewerInfo(path){
  finally{clearTimeout(timeout);viewerAbort.signal.removeEventListener('abort',stop)}
 }
 async function info(){while(!ended){try{
- const [events,s]=await Promise.all([readViewerInfo('/log').catch(()=>null),readViewerInfo('/state').catch(()=>null)]);
+ const started=performance.now(),pendingLog=readViewerInfo('/log').catch(()=>null);
+ const s=await readViewerInfo('/state').catch(()=>null);
  if(ended)break;
- if(events)log.innerHTML=events.reverse().map(e=>'<div><i>'+new Date(e.t).toLocaleTimeString()+'</i> <b>'+esc(e.tool)+'</b> '+esc(e.args)+'</div>').join('');
+ metrics.rtt.textContent=s?Math.round(performance.now()-started)+' ms':'—';
+ metrics.viewers.textContent=s?.stream?.viewers??'—';
+ $('health').textContent=!s?(ru?'Нет ответа от реле':'Relay unavailable'):s.stuck_s?(ru?'Агент не запрашивал команды, с — ':'No command poll for (s) ')+s.stuck_s:'';
  if(s){
   const native= !s.realtime_capable || s.live_realtime;
   if(viewerGeneration&&s.generation!==viewerGeneration){
    window.ViewerInput?.setOnline(false);
-   noVideo=false;if(abort)abort.abort();
+   restartStream();
   }
   viewerGeneration=s.generation;
   window.ViewerInput?.setPointer(!!s.live_pointer && native);window.ViewerInput?.setKeyboard(!!s.live_keyboard && native);window.ViewerInput?.setRealtime(!!s.live_realtime);window.ViewerInput?.setLook(s.look||{});window.ViewerInput?.setOnline(!!s.online && !s.paused);
   $('note').textContent=s.note||'';const c=s.color||'#38ff7a';document.documentElement.style.setProperty('--st',c);
   const p=s.plan;$('hPlan').hidden=!p;$('plan').innerHTML=p?p.stages.map((x,i)=>'<li style="--c:'+esc(x.color||c)+'" class="'+(i===p.current?'cur':(p.done||[]).includes(i)||i<p.current?'done':'')+'">'+esc(x.title)+'</li>').join(''):'';
-  if(!s.online)status(L.off,'bad');else if(s.paused)status(L.paused,'bad')}}catch(e){}
+  deviceWarning=!s.online?L.off:s.paused?L.paused:'';if(deviceWarning)status(deviceWarning,'bad')
+ }else window.ViewerInput?.setOnline(false);
+ const events=await pendingLog;
+ if(ended)break;
+ if(events)log.innerHTML=events.reverse().map(e=>'<div><i>'+new Date(e.t).toLocaleTimeString()+'</i> <b>'+esc(e.tool)+'</b> '+esc(e.args)+'</div>').join('');
+ }catch(e){}
  await new Promise(x=>setTimeout(x,1500))}}
 info();
 async function send(path,body){if(gone)return;try{const r=await fetch(base+path,{method:'POST',headers:{'content-type':'application/json','x-ctl':CTL},body:JSON.stringify(body)});if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.error||'HTTP '+r.status)}}catch(e){if(!gone)status(e.message,'bad')}}

@@ -1,3 +1,4 @@
+import { packetReader } from '../viewer-page.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -60,7 +61,7 @@ console.log('Video decoder ownership, frame disposal, bounded queue, IDR resync 
 // the same codec on the next attempt, without waiting for the page to reload.
 const liveFunction=source.slice(source.indexOf('async function live(){'),source.indexOf('(async()=>{while(!ended){',source.indexOf('async function live(){')));
 let clock=0, timer, seenSignal, reads=0;
-const playback=vm.createContext({
+const playback=vm.createContext({packetReader,
  AbortController,performance:{now:()=>clock},window:{VideoDecoder:Decoder},document:{hidden:false},
  setInterval(fn){timer=fn;return 1},clearInterval(){timer=null},base:'/fixture',mon:'',noVideo:false,paintSerial:0,paintedAt:0,
  dec:null,bytes:0,renderPending:0,streamStall:video.streamStall,resetPictures(){},accessEnded(){return false},handle(){},
@@ -82,3 +83,14 @@ assert.equal(await pingOnly,false);
 assert.equal(seenSignal.aborted,true);
 assert.equal(playback.noVideo,false,'a ping-only link incorrectly disabled video');
 console.log('Relay keepalive alone cannot mask a stalled stream or permanently disable H.264 PASS');
+
+// Fragmentation, multiple packets per read, keepalive and size limit on both paths.
+for (const allocate of [undefined, n => Buffer.allocUnsafe(n)]) {
+ const packets=[];
+ const consume=packetReader(p=>packets.push(Array.from(p)),allocate);
+ const key=[0,0,0,3,75,1,2,3],ping=[0,0,0,0,80];
+ for(const b of key)consume(Uint8Array.of(b));
+ consume(Uint8Array.from([...ping,...key,...ping]));
+ assert.deepEqual(packets,[key,ping,key,ping]);
+ assert.throws(()=>consume(Uint8Array.of(255,255,255,255,75)),RangeError);
+}

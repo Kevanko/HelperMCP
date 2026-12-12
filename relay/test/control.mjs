@@ -306,8 +306,14 @@ try {
   assert.ok(commands.filter(c=>c.code===first.code&&c.tool==='stream'&&c.args.on).every(c=>c.args.mon===-1&&c.args.codec==='h264'),'guest reconfigured the live monitor or codec');
   sharedAbort.abort();
   for(let n=0;n<30;n++){if((await(await fetch(viewer+'/state')).json()).stream.viewers===1)break;await sleep(20);if(n===29)assert.fail('closed guest stream stayed attached');}
+  // Replace only this tab's stream before the previous HTTP connection closes.
+  const replacement=await fetch(viewer+'/live?codec=jpeg&mon=1',{headers:{'x-viewer-client':client}});
+  assert.equal(replacement.status,200,'own old stream blocked monitor switch');
+  for(let n=0;n<30;n++){if((await reader.read()).done)break;if(n===29)assert.fail('old stream remained open');}
+  assert.equal((await(await fetch(viewer+'/state')).json()).stream.viewers,1);
+  const nextReader=replacement.body.getReader();
   assert.equal((await post(viewer+'/disconnect',{},CH)).status,200);
-  for(let n=0;n<30;n++){if((await reader.read()).done)break;if(n===29)assert.fail('stream remained open');}
+  for(let n=0;n<30;n++){if((await nextReader.read()).done)break;if(n===29)assert.fail('stream remained open');}
   const state=await(await fetch(viewer+'/state')).json();assert.equal(!!state.takeover,false,'disconnect left manual takeover active');
   assert.equal((await post(viewer+'/input',{a:'key',keys:'x'},CH)).status,409,'disconnected client sent input');
   assert.equal((await fetch(viewer+'/frame',{headers:{'x-viewer-client':client}})).status,409,'disconnected client kept polling frames');

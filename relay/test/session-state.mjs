@@ -85,6 +85,25 @@ try {
   await post('/a/bye',{final:true},reg.token);
   assert.equal((await status()).counts.sessions,0,'confirmed end retained the session');
 
+  // Relay restart requires both a prior grant and matching live device consent.
+  const approved = {os:'Windows synthetic', mode:'auto', access_request:1, persist:true, local_approval:true, parallel_run:1};
+  const devices = [];
+  for (const props of [{}, {local_approval:false}, {mode:'confirm'}, {}, {}]) {
+    devices.push(await (await post('/a/register',{...approved,...props},'')).json());
+  }
+  assert.equal((await post('/a/access/revoke',{},devices[3].token)).status,200);
+  await sleep(500);
+  await halt();await start();
+  admin=await loginAdmin();
+  const accessOf=async code=>(await (await admin('sessions')).json()).find(s=>s.code===code).access;
+  for (const [i,device] of devices.entries()) {
+    assert.equal(await accessOf(device.code),'required');
+    const response=await fetch(base+'/a/poll?short=1'+(i===4?'':'&resume_approval=1'),{headers:{Authorization:'Bearer '+device.token}});
+    assert.ok([200,204].includes(response.status));
+    assert.equal(await accessOf(device.code),i===0?'active':'required','consent case '+i);
+    await post('/a/bye',{final:true},device.token);
+  }
+
   const fixture = { os:'Windows synthetic', host:'Forgotten fixture', mode:'auto', persist:true, device_id:'forgotten-test-device' };
   const previous = await (await post('/a/register',fixture,'')).json();
   assert.equal((await post('/a/bye',{final:false},previous.token)).status,200);

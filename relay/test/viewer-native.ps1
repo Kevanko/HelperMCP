@@ -51,10 +51,14 @@ function Mark-State { $script:Marks++ }
 function Post-Result($r,$token) { $script:Result=$r }
 function T($ru,$en){$en}
 function Cut($s,$n){$s}
+# A denied command must not announce an active operator or mark work as started.
+$script:OperatorSeen=$false
 $script:AccessApproved=$false
 [H.UViewerFixture]::Events.Clear()
 Process-Command ([pscustomobject]@{id='standby-fixture';tool='type_text';args=@{text='blocked';viewer_input=$true}})
 Assert (-not $script:Result.ok -and [H.UViewerFixture]::Events.Count -eq 0 -and $script:Asks -eq 0) 'standby dispatched viewer input'
+Assert (-not $script:OperatorSeen) 'standby reported an active operator'
+$script:OperatorSeen=$true
 $script:AccessApproved=$true
 Process-Command ([pscustomobject]@{id='manual-fixture';tool='type_text';args=@{text='direct';viewer_input=$true}})
 Assert ($script:Result.ok -and $script:Result.data.text -eq 'ok') 'manual dispatcher failed'

@@ -2093,11 +2093,16 @@ function Do-SetMode($a) {   # admin panel only (never offered to the AI): switch
     @{ text = $m }
 }
 function Confirm-LocalAccess($message, [int]$seconds) {
-    if ($seconds -le 0 -or -not [Environment]::UserInteractive) { return $false }
-    $dialog = New-Object Windows.Forms.Form
-    $timer = New-Object Windows.Forms.Timer
+    if ($seconds -le 0 -or -not [Environment]::UserInteractive) {
+        Write-Orange (T 'Окно не открыто. Запрос истёк или рабочий стол недоступен.' 'Dialog unavailable. The request expired or no interactive desktop is available.')
+        return $false
+    }
+    $dialog = $null
+    $timer = $null
     $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
     try {
+        $dialog = New-Object Windows.Forms.Form -ErrorAction Stop
+        $timer = New-Object Windows.Forms.Timer -ErrorAction Stop
         $dialog.Text = 'HelperMCP'
         $dialog.ClientSize = New-Object Drawing.Size 470, 172
         $dialog.StartPosition = 'CenterScreen'
@@ -2128,13 +2133,18 @@ function Confirm-LocalAccess($message, [int]$seconds) {
         })
         $timer.Start()
         return ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes)
-    } finally { $timer.Dispose(); $dialog.Dispose() }
+    } catch {
+        Write-AgentLog ('Consent dialog failed: ' + $_.Exception.GetType().Name)
+        Write-Orange (T 'Не удалось открыть окно подтверждения. Запрос отклонён.' 'Could not display the confirmation window. Request denied.')
+        return $false
+    } finally { if ($timer) { $timer.Dispose() }; if ($dialog) { $dialog.Dispose() } }
 }
 function Do-RequestAccess($a) {
     if ([string]$a.request -notmatch '^[0-9a-f-]{36}$' -or -not $a.deadline_ms) { return @{ approved = $false } }
     $left = [Math]::Floor(([long]$a.deadline_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)
     $message = T 'Оператор запрашивает доступ к экрану и управлению. Разрешайте доступ, только если ожидаете этот запрос.' 'An operator is requesting screen access and control. Allow only if you expect this request.'
     if ($left -lt 1 -or -not [Environment]::UserInteractive) {
+        Write-Orange (T 'Окно не открыто. Запрос истёк или рабочий стол недоступен.' 'Dialog unavailable. The request expired or no interactive desktop is available.')
         Write-AgentLog 'Access request expired or no interactive desktop is available'
         return @{ approved = $false }
     }
@@ -4379,7 +4389,7 @@ function Orange($text) { if ($script:VT) { "$([char]27)[38;5;208m$text$([char]27
 function Write-Orange($text) { if ($script:VT) { [Console]::WriteLine((Orange $text)) } else { Write-Host $text -ForegroundColor DarkYellow } }
 function Status-Text {
     if ($script:AccessWaiting -and -not $script:AccessDialogVisible) { return @('wait', (T 'Открываем окно подтверждения…' 'Opening confirmation window…')) }
-    if ($script:AccessWaiting) { return @('wait', (T 'Запрос доступа · ответьте в окне подтверждения' 'Access request · respond in the confirmation window')) }
+    if ($script:AccessWaiting) { return @('wait', (T 'Ответьте в окне подтверждения' 'Please respond in the confirmation window')) }
     if ($script:Net -ne 'lost' -and $script:Mode -ne 'unattended' -and -not $script:AccessApproved) {
         return @('wait', (T 'Доступ закрыт · ожидание запроса оператора' 'Access locked · waiting for an operator request'))
     }
@@ -4389,9 +4399,9 @@ function Status-Text {
         'done' { @('ok', ([char]0x2714 + ' ' + (T 'Задача завершена' 'Task complete'))) }
         'away' { @('ok', ([char]0x25CF + ' ' + (T 'Агент на связи · без действий' 'Agent online · idle'))) }
         'paused' { @('wait', ('|| ' + (T 'Сеанс на паузе' 'Session paused'))) }
-        'ok' { @('ok', ([char]0x25CF + ' ' + (T 'Агент активен' 'Agent active'))) }
+        'ok' { @('ok', ([char]0x25CF + ' ' + (T 'Агент получил команду' 'Agent received a command'))) }
         'lost' { @('lost', ([char]0x25CC + ' ' + (T 'Связь потеряна, переподключение…' 'Connection lost, reconnecting…'))) }
-        default { @('ok', ([char]0x25CF + ' ' + (T 'Агент на связи · сеанс открыт' 'Agent online · session open'))) }
+        default { @('ok', ([char]0x25CF + ' ' + (T 'Соединение с реле установлено' 'Connected to relay'))) }
     }
 }
 function Show-Status {
@@ -4457,8 +4467,17 @@ function Ask-Permission($name, $a) {
     $details = @(Describe-Action $name $a)
     $message = (T 'Разрешить действие агента?' 'Allow this agent action?') + [Environment]::NewLine + ($details -join [Environment]::NewLine)
     Play-Sound 'ask'
-    if (-not (Confirm-LocalAccess (Cut $message 450) 35)) {
-        throw 'The user denied this action or did not respond. Do not repeat it.'
+    $script:AccessWaiting = $true
+    $script:AccessDialogVisible = $false
+    try {
+        Show-Status
+        if (-not (Confirm-LocalAccess (Cut $message 450) 35)) {
+            throw 'The user denied this action or did not respond. Do not repeat it.'
+        }
+    } finally {
+        $script:AccessWaiting = $false
+        $script:AccessDialogVisible = $false
+        Show-Status
     }
     Check-Esc
     Restore-Focus $fg
@@ -4619,14 +4638,6 @@ function Process-Command($cmd) {
     if ($manualInput -or $a.after_viewer_input) { $script:AiAt = $null }   # shared input can switch windows between bot commands
     $viewFrame = $name -eq 'screenshot' -and $a.view   # the operator's live viewer: no console line, no state change
     $meta = $name -in 'look', 'hold', 'task_done', 'stream', 'set_mode', 'request_access', 'set_launch_preferences'
-    if (-not $viewFrame -and -not $meta) {
-        $script:LastOp = [DateTime]::UtcNow
-        if (-not $script:OperatorSeen -or $script:Phase -ne 'ok') {
-            $first = -not $script:OperatorSeen
-            $script:OperatorSeen = $true; $script:Phase = 'ok'; Overlay-Send 'state ok'; Show-Status
-            if ($first) { Write-Host ('  ' + [char]0x25CF + ' ' + (T 'Агент активен' 'Agent active')) -ForegroundColor Green }
-        }
-    }
     if (-not $script:Preferences.quiet -and -not $viewFrame -and -not $meta -and $name -ne 'viewer_pointer') { Say-Step $name $a }
     $res = @{ id = $cmd.id }
     $pointerRelease = $name -eq 'viewer_pointer' -and $a.op -in 'release','cancel','kcancel'
@@ -4639,6 +4650,14 @@ function Process-Command($cmd) {
         if ([K__BUILD__.Keys]::Paused -and -not $Quiet.ContainsKey($name) -and -not $meta -and -not $pointerRelease) { throw 'PAUSED by the user (Esc menu). The session is kept. Do not retry now: use wait_online, then continue.' }
         $needsConsent = $AskTools -contains $name -or ($name -eq 'net_check' -and $a.mode -eq 'profile')
         if ($script:Mode -eq 'confirm' -and $needsConsent -and -not ($name -eq 'net_recover' -and $a.op -in 'list', 'templates', 'status', 'rollback') -and -not ($name -eq 'util' -and $ReadOnlyUtil -contains $a.op) -and -not ($name -eq 'fsop' -and $a.op -in 'preview', 'stat')) { Ask-Permission $name $a }
+        if (-not $viewFrame -and -not $meta) {
+            $script:LastOp = [DateTime]::UtcNow
+            if (-not $script:OperatorSeen -or $script:Phase -ne 'ok') {
+                $first = -not $script:OperatorSeen
+                $script:OperatorSeen = $true; $script:Phase = 'ok'; Overlay-Send 'state ok'; Show-Status
+                if ($first) { Write-Host ('  ' + [char]0x25CF + ' ' + (T 'Агент получил команду' 'Agent received a command')) -ForegroundColor Green }
+            }
+        }
         if (-not $manualInput -and $script:CursorOn -and $cmd.PSObject.Properties['cursor_artwork']) {
             Overlay-Send ('pointer64 ' + [string]$cmd.cursor_artwork)
         }

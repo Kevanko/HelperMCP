@@ -20,6 +20,15 @@ public static class VideoTestWorker {
  }
 }
 '@)
+# Simulate a bursty uplink and ensure recovery cannot oscillate on every sample.
+$budget = New-Object FVideoTest.VideoBudget
+$initial = $budget.Bitrate
+if ($budget.Observe(24,5,10,110)) { throw 'Single short burst degraded quality' }
+if (-not $budget.Observe(80,5,10,1313) -or $budget.Bitrate -ge $initial) { throw 'Blocked upload did not reduce bitrate' }
+1..8 | ForEach-Object { [void]$budget.Observe(100,5,10,1000) }
+if ($budget.Bitrate -ne 380000) { throw 'Missing bitrate floor' }
+1..7 | ForEach-Object { if ($budget.Observe(2,5,10,15)) { throw 'Quality restored too early' } }
+if (-not $budget.Observe(2,5,10,15) -or $budget.Bitrate -ne 700000) { throw 'Quality did not recover one level' }
 [VideoTestWorker]::Run()
 Write-Output 'Media Foundation worker initialization, RGB encoding, forced IDR and repeated disposal PASS'
 

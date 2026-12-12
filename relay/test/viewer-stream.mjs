@@ -61,7 +61,7 @@ console.log('Video decoder ownership, frame disposal, bounded queue, IDR resync 
 
 // A relay keepalive proves transport only. Close a ping-only stream and negotiate
 // the same codec on the next attempt, without waiting for the page to reload.
-const liveFunction=source.slice(source.indexOf('async function live(){'),source.indexOf('(async()=>{while(!ended){',source.indexOf('async function live(){')));
+const liveFunction=source.slice(source.indexOf('async function drainPackets('),source.indexOf('(async()=>{while(!ended){',source.indexOf('async function live(){')));
 let clock=0, timer, seenSignal, reads=0;
 const playback=vm.createContext({packetReader,
  AbortController,performance:{now:()=>clock},window:{VideoDecoder:Decoder},document:{hidden:false},
@@ -95,4 +95,22 @@ for (const allocate of [undefined, n => Buffer.allocUnsafe(n)]) {
  consume(Uint8Array.from([...ping,...key,...ping]));
  assert.deepEqual(packets,[key,ping,key,ping]);
  assert.throws(()=>consume(Uint8Array.of(255,255,255,255,75)),RangeError);
+}
+
+// A TCP burst must drain through WebCodecs in order without losing the IDR.
+{
+ const decoder=new EventTarget(),seen=[];
+ decoder.decodeQueueSize=4;
+ const burst=vm.createContext({dec:decoder,setTimeout,clearTimeout,handle:(type,p)=>seen.push(p[0])});
+ vm.runInContext(source.slice(source.indexOf('async function drainPackets('),source.indexOf('async function live(){')),burst);
+ const controller=new AbortController();
+ const packets=[1,2,3].map(n=>Uint8Array.of(0,0,0,1,86,n));
+ const draining=burst.drainPackets(packets,controller.signal);
+ assert.deepEqual(seen,[]);
+ decoder.decodeQueueSize=1;decoder.dispatchEvent(new Event('dequeue'));
+ await draining;assert.deepEqual(seen,[1,2,3]);
+ decoder.decodeQueueSize=4;
+ const cancelled=burst.drainPackets(packets,controller.signal);
+ controller.abort();await cancelled;
+ assert.deepEqual(seen,[1,2,3],'a monitor switch painted a stale packet');
 }

@@ -740,14 +740,16 @@ namespace F__BUILD__ {
       try { using (var surface=new CaptureSurface()) using (var st = OpenUpload(rq)) {
         int[] pa = null, ca = null; int curMon = -2, fw = 0, fh = 0; long q = 60; double sc = 1; var lastKey = DateTime.MinValue; Rectangle area = Rectangle.Empty; double interval = 33;
         RefreshStats(); var lastSys = DateTime.UtcNow;
+        var budget=new VideoBudget(); double networkTotal=0,peakWrite=0; bool resizeVideo=false;
         var perfAt=DateTime.UtcNow;double captureTotal=0,workTotal=0,writeTotal=0;int perfFrames=0,perfSent=0;
         while (run) {
           var t0 = DateTime.UtcNow;
-          if (mon != curMon) {
+          if (mon != curMon || resizeVideo) {
+            resizeVideo=false;
             if(encoder!=null){encoder.Dispose();encoder=null;}videoCodec=null;
             curMon = mon; var scr = System.Windows.Forms.Screen.AllScreens;
             area = curMon >= 0 && curMon < scr.Length ? scr[curMon].Bounds : System.Windows.Forms.SystemInformation.VirtualScreen;
-            sc = Math.Max(1.0, Math.Max(area.Width / 1366.0, area.Height / 900.0)); fw = ((int)(area.Width / sc)) & ~1; fh = ((int)(area.Height / sc)) & ~1; pa = null;
+            sc = Math.Max(1.0, Math.Max(area.Width / (double)budget.Width, area.Height / Math.Min(900.0,budget.Width*0.68))); fw = ((int)(area.Width / sc)) & ~1; fh = ((int)(area.Height / sc)) & ~1; pa = null;
           }
           Bitmap frame;
           try {
@@ -761,9 +763,11 @@ namespace F__BUILD__ {
             if(Video&&!videoFailed&&fw%2==0&&fh%2==0){
               try{
                 if(key&&encoder!=null){if(encoder.ForceKeyFrame())key=false;else{encoder.Dispose();encoder=null;videoCodec=null;}}
-                if(encoder==null){encoder=new MfEncoder(fw,fh,30,Math.Min(3000000,Math.Max(1800000,fw*fh*3)));key=false;}
+                if(encoder==null){encoder=new MfEncoder(fw,fh,30,Math.Min(budget.Bitrate,Math.Max(380000,fw*fh*3)));key=false;}
                 var encoding=DateTime.UtcNow;
-                foreach(var unit in encoder.EncodeRgb(ca)){
+                var units=encoder.EncodeRgb(ca);
+                var writing=DateTime.UtcNow;
+                foreach(var unit in units){
                   var codec=H264Codec(unit);if(codec!=null&&videoCodec!=codec){videoCodec=codec;
                     var metadata=Encoding.UTF8.GetBytes(string.Format(System.Globalization.CultureInfo.InvariantCulture,"{{\"codec\":\"{0}\",\"w\":{1},\"h\":{2},\"ox\":{3},\"oy\":{4},\"sc\":{5},\"mon\":{6},\"mons\":{7}}}",codec,fw,fh,area.Left,area.Top,sc,curMon,Mons()));
                     using(var config=new MemoryStream()){Put16(config,metadata.Length);config.Write(metadata,0,metadata.Length);Send(st,'C',config.ToArray());}
@@ -771,6 +775,8 @@ namespace F__BUILD__ {
                   if(videoCodec==null)throw new InvalidOperationException("H264 sequence parameters missing");
                   var payload=new byte[unit.Length+1];payload[0]=(byte)(H264Key(unit)?1:0);Buffer.BlockCopy(unit,0,payload,1,unit.Length);Send(st,'V',payload);perfSent++;
                 }
+                double uploadMs=(DateTime.UtcNow-writing).TotalMilliseconds;
+                networkTotal+=uploadMs;peakWrite=Math.Max(peakWrite,uploadMs);
                 writeTotal+=(DateTime.UtcNow-encoding).TotalMilliseconds;workTotal+=(encoding-t0).TotalMilliseconds;perfFrames++;
                 var previous=pa;pa=ca;ca=previous;
                 goto frameReady;
@@ -828,7 +834,11 @@ namespace F__BUILD__ {
             lastSys = DateTime.UtcNow; RefreshStats(); var snapshot=Interlocked.Exchange(ref stats,null);
             if(snapshot!=null)Send(st,'S',Encoding.UTF8.GetBytes(snapshot));
             if(perfFrames>0){var inv=System.Globalization.CultureInfo.InvariantCulture;
-              Send(st,'Q',Encoding.UTF8.GetBytes("{\"stream_id\":"+streamId+",\"stream_errors\":"+streamErrors+",\"stream_error\":\""+streamError+"\","+string.Format(inv,"\"capture_ms\":{0:F2},\"prepare_ms\":{1:F2},\"encode_write_ms\":{2:F2},\"capture_fps\":{3:F2},\"quality\":{4},\"capture_mode\":\"{5}\",\"sent_fps\":{6:F2},\"video\":\"{7}\"",captureTotal/perfFrames,workTotal/perfFrames,writeTotal/perfFrames,perfFrames/(DateTime.UtcNow-perfAt).TotalSeconds,q,surface.Mode,perfSent/(DateTime.UtcNow-perfAt).TotalSeconds,Video?(videoFailed?"fallback:"+videoError:"h264"):"jpeg")+"}"));
+              double encodeMs=Math.Max(0,writeTotal-networkTotal)/perfFrames,sendMs=networkTotal/perfFrames;
+              string timings=encoder==null?"":string.Format(inv,"\"encode_ms\":{0:F2},\"upload_ms\":{1:F2},\"peak_upload_ms\":{2:F2},",encodeMs,sendMs,peakWrite);
+              Send(st,'Q',Encoding.UTF8.GetBytes("{\"stream_id\":"+streamId+",\"stream_errors\":"+streamErrors+",\"stream_error\":\""+streamError+"\","+timings+string.Format(inv,"\"capture_ms\":{0:F2},\"prepare_ms\":{1:F2},\"encode_write_ms\":{2:F2},\"capture_fps\":{3:F2},\"quality\":{4},\"capture_mode\":\"{5}\",\"sent_fps\":{6:F2},\"video\":\"{7}\"",captureTotal/perfFrames,workTotal/perfFrames,writeTotal/perfFrames,perfFrames/(DateTime.UtcNow-perfAt).TotalSeconds,q,surface.Mode,perfSent/(DateTime.UtcNow-perfAt).TotalSeconds,Video?(videoFailed?"fallback:"+videoError:"h264"):"jpeg")+"}"));
+              if(encoder!=null && budget.Observe(sendMs,encodeMs,captureTotal/perfFrames,peakWrite))resizeVideo=true;
+              networkTotal=peakWrite=0;
               perfAt=DateTime.UtcNow;captureTotal=workTotal=writeTotal=0;perfFrames=perfSent=0;
             }
           } // Process enumeration and publisher reads never block capture.
@@ -1235,7 +1245,10 @@ namespace F__BUILD__ {
             if (c == null || pick.Key != c.Key) Switch(pick, "relay unreachable", true);
             lastOk = DateTime.UtcNow;
           }
-          else if ((DateTime.UtcNow - failTold).TotalSeconds > 30) { failTold = DateTime.UtcNow; var sb = new StringBuilder(); for (int i = 0; i < ord.Count; i++) { string w; lock (why) why.TryGetValue(ord[i].Key, out w); sb.Append(ord[i].Name).Append(" FAIL").Append(w != null ? " (" + w + ")" : "").Append("; "); } Emit("route", "no route reaches the relay: " + sb + Port443()); }
+          else if ((DateTime.UtcNow - failTold).TotalSeconds > 30) { failTold = DateTime.UtcNow; var sb = new StringBuilder(); for (int i = 0; i < ord.Count; i++) { string w; lock (why) why.TryGetValue(ord[i].Key, out w); sb.Append(ord[i].Name).Append(" FAIL").Append(w != null ? " (" + w + ")" : "").Append("; "); } string detail = sb.ToString();
+            if (detail.Contains("HTTP 502") || detail.Contains("HTTP 503") || detail.Contains("HTTP 504"))
+              Emit("route", "relay HTTP error: " + detail);
+            else Emit("route", "relay probe failed: " + detail + Port443()); }
         } catch (Exception e) { Emit("route", "route check failed: " + e.Message); }
       }
     }
@@ -1303,19 +1316,39 @@ namespace K__BUILD__ {
     static void Say(string s) { try { Console.WriteLine(s); } catch { } }
     static void Ov(string line) { try { var o = Overlay; if (o != null) lock (o) o.WriteLine(line); } catch { } }
     // the pinned header: a box over the full width of the console, every line centred and closed on the right
-    public static int W() { try { return Math.Max(40, Math.Min(200, Console.WindowWidth - (VT ? 0 : 1))); } catch { return 79; } }
+    public static int W() { try { return Math.Max(14, Math.Min(200, Console.WindowWidth - 1)); } catch { return 79; } }
     static string Pad(string t, int w, out int left) { if (t.Length > w) t = t.Substring(0, w); left = (w - t.Length) / 2; return t; }
     public static string Row(string text, string ansi) {
       int w = W() - 2, l; var t = Pad(text, w, out l);
       return C("33", "\u2502") + new string(' ', l) + (VT && ansi != null ? "\u001b[" + ansi + "m" + t + "\u001b[0m" : t) + new string(' ', w - t.Length - l) + C("33", "\u2502");
     }
     public static string CodeRow(string label, string code, string tail) {
-      int w = W() - 2; string plain = label + "  " + " " + code + " " + (tail.Length > 0 ? "   " + tail : ""); int l = Math.Max(0, (w - plain.Length) / 2), r = Math.Max(0, w - plain.Length - l);
+      int w = W() - 2;
+      if (label.Length + code.Length + tail.Length + 7 > w) tail = "";
+      if (label.Length + code.Length + 4 > w) return Row(code, "30;43");
+      string plain = label + "  " + " " + code + " " + (tail.Length > 0 ? "   " + tail : ""); int l = Math.Max(0, (w - plain.Length) / 2), r = Math.Max(0, w - plain.Length - l);
       return C("33", "\u2502") + new string(' ', l) + C("33", label + "  ") + C("30;43", " " + code + " ") + (tail.Length > 0 ? C("32", "   " + tail) : "") + new string(' ', r) + C("33", "\u2502");
     }
     public static string Top(string title) { int w = W() - 2; string t = " " + title + " "; int l = (w - t.Length) / 2; return C("33", "\u250C" + new string('\u2500', l) + t + new string('\u2500', Math.Max(0, w - l - t.Length)) + "\u2510"); }
     public static string Bottom() { return C("33", "\u2514" + new string('\u2500', W() - 2) + "\u2518"); }
-    public static void Status(string text, bool ok) { if (!VT || MenuOpen || String.IsNullOrEmpty(text)) return; try { Console.Write("\u001b7\u001b[5;1H\u001b[2K" + Row(text, ok ? "1;32" : "1;38;5;208") + "\u001b8"); } catch { } }
+    static volatile int headerHeight, headerWidth;
+    public static bool HeaderChanged() {
+      return VT && !MenuOpen && (headerHeight != Console.WindowHeight || headerWidth != Console.WindowWidth);
+    }
+    public static void PinHeader() {
+      if (!VT || MenuOpen) return;
+      headerHeight = Console.WindowHeight; headerWidth = Console.WindowWidth;
+      // Rows 1-7 belong to the header. Scroll only the log below it.
+      if (headerHeight >= 10 && headerWidth >= 16)
+        Console.Write("\u001b[8;" + headerHeight + "r\u001b[8;1H");
+    }
+    public static void Status(string text, bool ok) {
+      if (!VT || MenuOpen || String.IsNullOrEmpty(text)) return;
+      try {
+        if (headerHeight < 10 || headerWidth < 16 || HeaderChanged()) { Say(C(ok ? "32" : "33",text)); return; }
+        Console.Write("\u001b7\u001b[5;1H\u001b[2K" + Row(text, ok ? "1;32" : "1;38;5;208") + "\u001b8");
+      } catch { }
+    }
     public static void Post(string path, string json) {
       try { var rq = (HttpWebRequest)WebRequest.Create(Relay + path); rq.Method = "POST"; rq.Headers["Authorization"] = "Bearer " + Token; rq.ContentType = "application/json"; rq.Timeout = 3000;
         var b = System.Text.Encoding.UTF8.GetBytes(json); rq.ContentLength = b.Length; using (var st = rq.GetRequestStream()) st.Write(b, 0, b.Length); rq.GetResponse().Close(); } catch { }
@@ -2083,7 +2116,10 @@ function Confirm-LocalAccess($message, [int]$seconds) {
         $reject.SetBounds(336, 116, 112, 34)
         $dialog.Controls.AddRange([Windows.Forms.Control[]]@($label, $accept, $reject))
         $dialog.CancelButton = $reject; $dialog.AcceptButton = $reject; $dialog.ActiveControl = $reject
-        $dialog.Add_Shown({ $dialog.Activate() })
+        $dialog.Add_Shown({
+            $dialog.Activate()
+            if ($script:AccessWaiting) { $script:AccessDialogVisible = $true; Show-Status }
+        })
         $timer.Interval = if ($script:Detached) { 200 } else { [Math]::Min(40000, $seconds * 1000) }
         $timer.Add_Tick({
             if ([DateTime]::UtcNow -ge $deadline -or ($script:Detached -and [B__BUILD__.Tray]::End)) {
@@ -2098,11 +2134,20 @@ function Do-RequestAccess($a) {
     if ([string]$a.request -notmatch '^[0-9a-f-]{36}$' -or -not $a.deadline_ms) { return @{ approved = $false } }
     $left = [Math]::Floor(([long]$a.deadline_ms - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)
     $message = T 'Оператор запрашивает доступ к экрану и управлению. Разрешайте доступ, только если ожидаете этот запрос.' 'An operator is requesting screen access and control. Allow only if you expect this request.'
+    if ($left -lt 1 -or -not [Environment]::UserInteractive) {
+        Write-AgentLog 'Access request expired or no interactive desktop is available'
+        return @{ approved = $false }
+    }
     $script:AccessWaiting = $true
-    Show-Status
-    Write-Orange (T 'Запрос доступа: ответьте в окне подтверждения.' 'Access request: respond in the confirmation window.')
-    try { $script:AccessApproved = Confirm-LocalAccess $message ([int][Math]::Max(0, [Math]::Min(35, $left))) }
-    finally { $script:AccessWaiting = $false; Show-Status }
+    $script:AccessDialogVisible = $false
+    try {
+        Show-Status
+        $script:AccessApproved = Confirm-LocalAccess $message ([int][Math]::Min(35, $left))
+    } finally {
+        $script:AccessWaiting = $false
+        $script:AccessDialogVisible = $false
+        Show-Status
+    }
     if ($script:Mode -eq 'auto' -and $script:AccessApproved -and $script:Persist) {
         $script:ResumeApproval = $true
         Save-Session $script:Code $script:Token $script:Mode
@@ -4188,6 +4233,7 @@ function Set-ConsoleMenu {
     [K__BUILD__.Keys]::MenuHelp = T '↑ ↓ выбор   Enter / Пробел применить   Esc назад' '↑ ↓ select   Enter / Space apply   Esc back'
 }
 function Read-ConsoleMenu {
+    if ($script:KeysOn -and $script:HdrDrawn -and [K__BUILD__.Keys]::HeaderChanged()) { Draw-Header $script:Code $false }
     if ($script:KeysOn -and [K__BUILD__.Keys]::ReaderError) {
         Write-AgentLog ('console input stopped: ' + [K__BUILD__.Keys]::ReaderError)
         $script:KeysOn = $false
@@ -4306,7 +4352,11 @@ function Outage-Tick {   # after every failed poll: diagnose after ~4 s, repair 
 $script:RouteQ = New-Object Collections.ArrayList; $script:RouteKey = ''
 function Route-Events {   # route switches seen by the watchdog: into the local log at once, to the relay as soon as it is reachable
     try {
-        foreach ($e in [F__BUILD__.Route]::Drain()) { $t, $m = $e -split '\|', 2; Write-AgentLog "route: $m"; [void]$script:RouteQ.Add(@($t, $m)); if ($t -eq 'route') { Write-Orange ('  ' + [char]0x21C4 + ' ' + $m) } }
+        foreach ($e in [F__BUILD__.Route]::Drain()) { $t, $m = $e -split '\|', 2; Write-AgentLog "route: $m"; [void]$script:RouteQ.Add(@($t, $m)); if ($t -eq 'route') {
+                if ($m -match '^relay HTTP error: .*HTTP (50[234])') {
+                    Write-Orange (T "Реле временно недоступно (HTTP $($Matches[1])). Повторяем подключение." "Relay temporarily unavailable (HTTP $($Matches[1])). Retrying.")
+                } else { Write-Orange ('  ' + [char]0x21C4 + ' ' + $m) }
+            } }
         $k = [F__BUILD__.Route]::Key(); if ($k -and $k -ne $script:RouteKey) { $script:RouteKey = $k; try { [void](New-Item $StateDir -ItemType Directory -Force); Set-Content -Path (Join-Path $StateDir 'route.txt') -Value $k -Encoding ASCII } catch { } }
         if ($script:Net -eq 'ok' -and $script:Token) { while ($script:RouteQ.Count) { $q = $script:RouteQ[0]; try { [void](Api '/a/event' @{ type = $q[0]; msg = $q[1] } $script:Token 6) } catch { break }; $script:RouteQ.RemoveAt(0) } }
     } catch { }
@@ -4328,6 +4378,7 @@ function Do-AgentLog($a) {
 function Orange($text) { if ($script:VT) { "$([char]27)[38;5;208m$text$([char]27)[0m" } else { $text } }
 function Write-Orange($text) { if ($script:VT) { [Console]::WriteLine((Orange $text)) } else { Write-Host $text -ForegroundColor DarkYellow } }
 function Status-Text {
+    if ($script:AccessWaiting -and -not $script:AccessDialogVisible) { return @('wait', (T 'Открываем окно подтверждения…' 'Opening confirmation window…')) }
     if ($script:AccessWaiting) { return @('wait', (T 'Запрос доступа · ответьте в окне подтверждения' 'Access request · respond in the confirmation window')) }
     if ($script:Net -ne 'lost' -and $script:Mode -ne 'unattended' -and -not $script:AccessApproved) {
         return @('wait', (T 'Доступ закрыт · ожидание запроса оператора' 'Access locked · waiting for an operator request'))
@@ -4364,7 +4415,7 @@ function Draw-Header($code, $copied) {
     if ($script:Detached -or [K__BUILD__.Keys]::MenuOpen) { return }
     $e = [char]27; $k = [K__BUILD__.Keys]
     try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    try { if ($script:VT) { [Console]::Write("$e[2J$e[H") } else { Clear-Host } } catch { }
+    try { if ($script:VT) { [Console]::Write("$e[r$e[2J$e[H") } else { Clear-Host } } catch { }
     $k::VT = $script:VT
     $x = Status-Text; $relayHost = try { ([Uri]$RELAY).Host } catch { $RELAY }
     $lines = @(
@@ -4376,6 +4427,7 @@ function Draw-Header($code, $copied) {
         $k::Row((T 'Ctrl+P / Esc · Открыть меню' 'Ctrl+P / Esc · Open menu'), '36'),
         $k::Bottom())
     foreach ($l in $lines) { if ($script:VT) { [Console]::WriteLine($l) } else { Write-Host $l -ForegroundColor Yellow } }
+    if ($script:VT) { try { $k::PinHeader() } catch { } }
     $script:HdrDrawn = $true
     $script:HeaderStatus = $x[1]
 }

@@ -169,6 +169,21 @@ $agentSource = [IO.File]::ReadAllText((Join-Path $root 'agent/agent.ps1'))
     Write-Output 'Expired mode requests are rejected before opening local consent PASS'
 }
 & {
+    # Only refer to the confirmation window after its Shown event.
+    $status = [regex]::Match($agentSource, '(?ms)^function Status-Text .*?^\}')
+    Invoke-Expression $status.Value
+    function T($r,$e) { $e }
+    $script:AccessWaiting = $true
+    $script:AccessDialogVisible = $false
+    Assert ((Status-Text)[1] -like 'Opening confirmation window*') 'premature prompt before Shown'
+    $script:AccessDialogVisible = $true
+    Assert ((Status-Text)[1] -match 'respond in the confirmation window') 'missing visible prompt'
+    $script:AccessWaiting = $false
+    $script:AccessDialogVisible = $false
+    $script:Mode = 'auto'; $script:AccessApproved = $false
+    Assert ((Status-Text)[1] -match 'Access locked') 'stale consent prompt'
+}
+& {
     # Decode a private 32-bit DIB cursor without changing the desktop cursor.
     $cursorParser = [regex]::Match($agentSource, '(?ms)^function Read-Cur32\(.*?^\}')
     Assert $cursorParser.Success 'cursor parser not found'

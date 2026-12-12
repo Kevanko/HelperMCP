@@ -3,6 +3,26 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+// One sample per telemetry interval. Reduce pressure quickly but only raise
+// quality after sustained headroom. A level change starts a fresh IDR stream.
+public sealed class VideoBudget {
+ static readonly int[] widths={1366,1152,960,800};
+ static readonly int[] rates={2200000,1200000,700000,380000};
+ int level, healthy, slow;
+ public int Width { get {return widths[level];} }
+ public int Bitrate { get {return rates[level];} }
+ public bool Observe(double writeMs,double encodeMs,double captureMs,double peakWriteMs){
+  bool congested=writeMs>20 || encodeMs+captureMs>47 || peakWriteMs>450;
+  slow=congested?slow+1:0;
+  healthy=!congested && writeMs<6 && encodeMs+captureMs<28 && peakWriteMs<100 ? healthy+1:0;
+  int before=level;
+  if(slow>=2 || writeMs>60 || peakWriteMs>900) level=Math.Min(rates.Length-1,level+1);
+  else if(healthy>=8) level=Math.Max(0,level-1);
+  if(before==level)return false;
+  slow=healthy=0;
+  return true;
+ }
+}
 public sealed class MfEncoder : IDisposable {
  [DllImport("mfplat.dll")]static extern int MFStartup(uint version,uint flags);
  [DllImport("mfplat.dll")]static extern int MFShutdown();

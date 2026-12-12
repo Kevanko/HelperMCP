@@ -304,13 +304,17 @@ function plot(now,fps){
  $('trace').setAttribute('d',line);
  $('area').setAttribute('d',line+'L270 58H'+points[0][0]+'Z');
 }
-for(const [id,en,label] of [['rate','Bitrate','Битрейт'],['res','Frame','Кадр'],['format','Codec','Кодек'],['capture','Capture','Захват'],['sent','Sent','Отправка'],['rtt','Relay RTT','Отклик реле'],['viewers','Viewers','Зрителей']]){
+for(const [id,en,label] of [['rate','Bitrate','Битрейт'],['res','Frame','Кадр'],['format','Codec','Кодек'],['capture','Capture','Захват'],['sent','Sent','Отправка'],['encode','Encode','Кодирование'],['upload','Upload','Отправка в сеть'],['peak','Peak upload','Пик отправки'],['rtt','Browser ↔ relay','Браузер ↔ реле'],['viewers','Viewers','Зрителей']]){
  const cell=document.createElement('span'),value=document.createElement('strong');
  cell.append(icon(id),ru?label:en);value.textContent='—';cell.append(value);$('stats').append(cell);metrics[id]=value;
 }
 let sampleAt=performance.now(),qualityAt=0,deviceWarning='';
 window.updateQuality=q=>{
  qualityAt=performance.now();
+ for(const [id,n] of [['encode',q.encode_ms],['upload',q.upload_ms],['peak',q.peak_upload_ms]]){
+  metrics[id].textContent=Number.isFinite(n)&&n>=0?n.toFixed(1)+' ms':'—';
+  metrics[id].style.color=n>100?'var(--hot)':'';
+ }
  metrics.capture.textContent=q.capture_fps.toFixed(1)+' fps';
  metrics.sent.textContent=q.sent_fps.toFixed(1)+' fps';
 };
@@ -324,7 +328,7 @@ setInterval(()=>{
  metrics.rate.textContent=(bytes*8/elapsed/1000).toFixed(2)+(ru?' Мбит/с':' Mbps');
  metrics.res.textContent=paintSerial?cv.width+' × '+cv.height:'—';
  metrics.format.textContent=displayCodec||'—';
- if(now-qualityAt>10000)metrics.capture.textContent=metrics.sent.textContent='—';
+ if(now-qualityAt>10000)for(const id of ['capture','sent','encode','upload','peak'])metrics[id].textContent='—';
  sampleAt=now;frames=0;bytes=0;
 },1000);
 const jpeg=b=>createImageBitmap(new Blob([b],{type:'image/jpeg'}));
@@ -431,6 +435,35 @@ function handle(ty,p){if(ended)return;const dv=new DataView(p.buffer,p.byteOffse
   const key=!!(p[0]&1);if(dec.decodeQueueSize>3){videoWaitKey=true;if(abort)abort.abort();return}if(videoWaitKey&&!key)return;if(key)videoWaitKey=false;
   try{dec.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Math.round(performance.now()*1000),data:p.subarray(1)}))}catch(_){noVideo=true;if(abort)abort.abort()}}}
 let noVideo=false,videoWaitKey=true;
+async function drainPackets(packets,signal){
+ for(const packet of packets){
+  if(signal.aborted)return;
+  const ty=String.fromCharCode(packet[4]);
+  // One read can contain many frames after network jitter. Stop reading while
+  // the decoder catches up, instead of closing a healthy connection.
+  if(ty==='V'&&dec?.decodeQueueSize>3){
+   const current=dec;
+   await new Promise(resolve=>{
+    const finish=()=>{
+     current.removeEventListener('dequeue',ready);
+     signal.removeEventListener('abort',finish);
+     clearTimeout(limit);resolve();
+    };
+    const ready=()=>{if(current.decodeQueueSize<=3)finish()};
+    const limit=setTimeout(finish,350);
+    signal.addEventListener('abort',finish,{once:true});
+    current.addEventListener('dequeue',ready);
+    ready();
+   });
+   if(signal.aborted||dec!==current)return;
+  }
+  if((ty==='K'||ty==='T')&&renderPending>=3){
+   await Promise.race([chain,sleep(350)]);
+   if(signal.aborted)return;
+  }
+  handle(ty,packet.subarray(5));
+ }
+}
 async function live(){
  streamConflict=false;
  const my=new AbortController();abort=my;
@@ -444,13 +477,15 @@ async function live(){
   if(accessEnded(r))return true;
   if(r.status===409){const refusal=await r.json().catch(()=>({}));streamConflict=refusal.error==='stream-conflict'}
   if(!r.ok||!r.body)return false;
-  const rd=r.body.getReader(),feed=packetReader(packet=>{
-   if(my.signal.aborted)return;
-   const ty=String.fromCharCode(packet[4]);
-   if(ty!=='P')lastData=performance.now();
-   handle(ty,packet.subarray(5));
+  const rd=r.body.getReader(),packets=[],feed=packetReader(packet=>{
+   if(packet[4]!==80)lastData=performance.now();
+   packets.push(packet);
   });
-  for(;;){const x=await rd.read();if(x.done||my.signal.aborted)break;bytes+=x.value.length;feed(x.value)}
+  for(;;){
+   const x=await rd.read();if(x.done||my.signal.aborted)break;
+   bytes+=x.value.length;feed(x.value);
+   await drainPackets(packets,my.signal);packets.length=0;
+  }
  }catch(e){}finally{
    clearInterval(watchdog);
    my.abort();

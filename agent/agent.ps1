@@ -4705,28 +4705,27 @@ function Start-Helper {
         }
     }
     $token = $r.token; $script:Token = $token; $code = $script:Code = $r.code
+    if (-not $script:Detached) {
+        Write-Host (T 'Сервер ответил. Подготовка сеанса…' 'Registered. Preparing session…') -ForegroundColor Cyan
+    }
     $script:AccessApproved = $r.access_granted -eq $true
     if ($localApproval -and $script:AccessApproved) { $script:ResumeApproval = $true }
     if ($script:Persist) {
         Save-Session $code $token $mode
-        if (-not $env:HELPER_NO_AUTOSTART -and $script:Preferences.startup) {
-            try {
-                $af = Join-Path $StateDir 'agent.ps1'
-                $task = Get-ScheduledTask -TaskName 'HelperMCP' -ErrorAction SilentlyContinue
-                $run = (Get-ItemProperty -Path $RunKey -Name 'HelperMCP' -ErrorAction SilentlyContinue).HelperMCP
-                if ($task.State -ne 'Disabled' -and (-not $saved -or (-not $task -and (-not $run -or $run.Length -gt 260)) -or
-                    -not (Test-Path -LiteralPath $af) -or -not [IO.File]::ReadAllText($af).Contains('namespace F__BUILD__ {') -or
-                    ((Get-Date) - (Get-Item -LiteralPath $af).LastWriteTime).TotalHours -gt 24)) {
-                    Install-Autostart
-                }
-            } catch { Write-AgentLog ('autostart refresh: ' + $_.Exception.GetType().Name) }
+        # A saved session must not depend on Task Scheduler or CIM responding.
+        if (-not $saved -and -not $env:HELPER_NO_AUTOSTART -and $script:Preferences.startup) {
+            try { Install-Autostart }
+            catch { Write-AgentLog ('autostart setup: ' + $_.Exception.GetType().Name) }
         }
     }
     Write-AgentLog "session $code $(if ($r.resumed) { 'resumed' } else { 'started' }) persist=$($script:Persist) relay=$RELAY"
     if ($script:Detached) {
         [B__BUILD__.Tray]::Status = 'HelperMCP · ' + $code
     } else {
-        $copied = $false; try { Set-Clipboard -Value $code; $copied = $true } catch { try { $code | clip; $copied = $true } catch { } }
+        $copied = $false
+        if (-not $saved) {
+            try { Set-Clipboard -Value $code; $copied = $true } catch { }
+        }
         Enable-VT; Draw-Header $code $copied
     }
     [K__BUILD__.Keys]::Relay = $RELAY; [K__BUILD__.Keys]::Token = $script:Token; [F__BUILD__.Route]::Token = $script:Token; $script:KeysOn = $false

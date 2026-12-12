@@ -29,6 +29,7 @@ import {createAdmin} from '../admin.mjs';
   assert.equal(health(s).stuck_in,'run');
   s.lastPoll=99000;
   assert.equal(health(s).stuck_s,undefined);
+  assert.equal(health({online:true,registeredAt:5000}).stuck_in,'startup');
   s.lastPoll=5000;s.online=false;
   assert.equal(health(s).stuck_s,undefined);
 }

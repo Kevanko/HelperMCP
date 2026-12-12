@@ -988,7 +988,8 @@
         el('div', { class: 'state' },
           el('b', { class: s.stuck_s ? 'amber' : tone }, el('i'), s.stuck_s ? 'Нет опроса команд' : state),
           small(access),
-          s.stuck_s ? small(ago(s.stuck_s) + (s.stuck_in !== 'unknown' ? ' · без ответа: ' + s.stuck_in : '')) : null,
+          s.stuck_s ? small(ago(s.stuck_s) + (s.stuck_in === 'startup' ? ' · запуск' :
+            s.stuck_in !== 'unknown' ? ' · без ответа: ' + s.stuck_in : '')) : null,
         ),
         el('div', { class: 'mode' }, mode(s), small(s.ip === 'unix:' ? '—' : s.ip || '—')),
         el('div', { class: 'actions' }, open, more),

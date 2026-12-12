@@ -463,14 +463,16 @@ function oldestDispatch(s) {
   return first;
 }
 function commandHealth(s) {
-  if (!s.lastPoll || !isOnline(s) || s.paused) return {};
-  const age = Date.now() - s.lastPoll;
+  const since = s.lastPoll || s.registeredAt;
+  if (!since || !isOnline(s) || s.paused) return {};
+  const age = Date.now() - since;
   if (age <= 20_000) return {};
-  return { stuck_s: Math.floor(age / 1000), stuck_in: oldestDispatch(s)?.tool || 'unknown' };
+  return { stuck_s: Math.floor(age / 1000), stuck_in: s.lastPoll ? oldestDispatch(s)?.tool || 'unknown' : 'startup' };
 }
 function stuckText(s, timeoutMs, tool) {
   const now = Date.now(), poll = s.lastPoll ? Math.round((now - s.lastPoll) / 1000) : null, took = oldestDispatch(s);
   const head = `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for the agent`;
+  if (!s.lastPoll && s.registeredAt) return head + ' (registered, but the first command poll has not arrived).';
   if (s.mode === 'confirm') return head + ` (ask mode: the user has not answered the question on the PC${took ? ' about ' + took.tool : ''} yet).`;   // the agent waits for a key and does not poll meanwhile
   if (poll !== null && poll >= 20) {
     const busy = took ? ` No result received for ${took.tool} dispatched ${Math.round((now - took.t) / 1000)}s ago.` : '';
@@ -1541,6 +1543,8 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
           clearAccess(want, old, keepViewers ? 'The device reconnected.' : 'The device reconnected. Request access again.', keepViewers);
         }
         old.lastSeen = Date.now(); old.lastSeenKnown = true; old.awaitingReconnect = false; old.restoredAt = 0; old.ip = ip; old.mode = nextMode; old.persist = !!info.persist; old.keepMs = /android/i.test(String(info.os || '')) ? 6 * 3600_000 : undefined; old.paused = false;
+        old.registeredAt = Date.now();
+        old.lastPoll = null;
         old.info.viewer_pointer = info.viewer_pointer === 1 ? 1 : 0;
         old.info.viewer_keyboard = info.viewer_keyboard === 1 ? 1 : 0;
         old.info.cursor_artwork = info.cursor_artwork === 1;
@@ -1574,6 +1578,7 @@ python3 <(curl -fsSL ${baseUrl(req)}/p)
         ...(profile && { note: profile.note, lookForce: profile.lookForce, ...Object.fromEntries(lookKeys.map(key => [key, profile[key]])) }),
       });
       endedDevices.delete(code);
+      s.registeredAt = Date.now();
       s.info.launch_preferences = launchPreferences(info.launch_preferences);
       s.info.parallel_run = info.parallel_run === 1 ? 1 : 0;
       sessions.set(code, s); save();

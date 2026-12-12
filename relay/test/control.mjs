@@ -239,6 +239,24 @@ try {
   assert.equal(requestedDownload.origin,base,'client substituted its own download link');
   assert.deepEqual(Buffer.from(await (await fetch(requestedDownload)).arrayBuffer()),first.requestedFile);
   delete first.requestedFile;
+  // Cancellation is scoped to the queued transfer and must never reach the device.
+  first.pausePolling=true;
+  await sleep(120);
+  const cancelled=post(viewer+'/get',{path:'cancelled.bin'},CH);
+  let task;
+  for(let n=0;n<40&&!task;n++){
+    const devices=await (await admin('sessions')).json();
+    task=devices.find(row=>row.code===first.code).tasks.find(t=>t.tool==='fetch_file');
+    if(!task)await sleep(25);
+  }
+  assert.ok(task?.queued && task.cancelId);
+  assert.equal((await admin('cancel-queued',{code:second.code,id:task.cancelId})).status,409);
+  assert.equal((await admin('cancel-queued',{code:first.code,id:task.cancelId})).status,200);
+  assert.equal((await cancelled).status,503);
+  assert.equal((await admin('cancel-queued',{code:first.code,id:task.cancelId})).status,409);
+  first.pausePolling=false;
+  await sleep(120);
+  assert.equal(commands.some(c=>c.args.path==='cancelled.bin'),false);
   const gesture='1'.repeat(32);
   assert.equal((await post(viewer+'/input',{a:'pointer',phase:'down',gesture,seq:1,x:10,y:20},CH)).status,200);
   assert.equal((await post(viewer+'/input',{a:'pointer',phase:'up',gesture,seq:2,x:40,y:50},CH)).status,200);

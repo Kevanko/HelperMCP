@@ -90,8 +90,9 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
         online: !s.ended && d.isOnline(s), access: s.ended ? 'required' : d.hasAccess(s) ? 'active' : s.accessRequest ? 'pending' : 'required', paused: !!s.paused, taken: !!(s.takeover && now - s.takeover < 300_000),
         launch_preferences: d.launchPreferences(s.info?.launch_preferences),
         last_seen_s: d.contactAge(s), created: s.created, ip: s.ip, running: s.pending?.size || 0, queued: s.queue?.length || 0, note: s.note || '', color: s.lookForce || s.lookColor || '', ...d.effLook(s),
-        tasks: [...(s.pending?.values() || [])].map(p => ({
-          tool: p.tool, started: p.t0, queued: !p.dispatched
+        tasks: [...(s.pending || [])].map(([id,p]) => ({
+          tool: p.tool, started: p.t0, queued: !p.dispatched,
+          cancelId: !p.dispatched && ['run','push_file','fetch_file'].includes(p.tool) ? id : undefined
         })),
         recent: (s.log || []).slice(-6).map((l) => ({ ago_s: Math.round((now - l.t) / 1000), tool: l.tool, args: l.args })),
       })).sort((a, b) => Number(b.online) - Number(a.online) || (a.last_seen_s ?? Infinity) - (b.last_seen_s ?? Infinity))); return true;
@@ -112,6 +113,23 @@ export function makeAdminHandler(d) {   // d: { dir, here, sessions, makeViewer,
     }
     if (req.method !== 'POST') { send(res, 404, { error: 'unknown' }); return true; }
     const b = JSON.parse((await d.body(req, 5000)) || '{}');
+    if (api === 'cancel-queued') {
+      const code = String(b.code || '').toUpperCase();
+      const session = d.sessions.get(code);
+      const task = session?.pending.get(b.id);
+      const index = session?.queue.findIndex(q => q.id === b.id);
+      if (!task || task.dispatched || index < 0 || !['run','push_file','fetch_file'].includes(task.tool)) {
+        send(res, 409, {error:'Задача уже отправлена или завершена.'});
+        return true;
+      }
+      session.queue.splice(index, 1);
+      session.pending.delete(b.id);
+      clearTimeout(task.timer);
+      task.reject(new Error('Cancelled by the administrator before dispatch.'));
+      d.audit('admin_cancel_queued', {code, tool:task.tool});
+      send(res, 200, {cancelled:true});
+      return true;
+    }
     if (api === 'open') {
       const code = String(b.code || '').toUpperCase(); if (!d.sessions.has(code)) { send(res, 404, { error: 'no such session' }); return true; }
       if (!d.hasAccess(d.sessions.get(code))) { send(res, 403, { error: 'Request access on the device first.' }); return true; }

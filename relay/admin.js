@@ -1029,10 +1029,25 @@
       if (tab === 'tasks') {
         const tasks = rows.flatMap((s) =>
           (s.tasks || []).map((t) =>
-            line(s.host || s.code, t.tool, stamp(t.started), (t.queued ? 'В очереди' : 'В работе') + ' · ' + ago(Math.max(0, Math.floor((Date.now() - t.started) / 1000)))),
+            line(
+              s.host || s.code,
+              t.tool,
+              (t.queued ? 'В очереди' : 'В работе') + ' · ' + ago(Math.max(0, Math.floor((Date.now() - t.started) / 1000))),
+              t.cancelId ? button('Отменить', async () => {
+                if (!await confirmBox('Снять задачу с очереди?', t.tool + ' · ' + (s.host || s.code), 'Снять')) return;
+                try {
+                  await call('cancel-queued', { code: s.code, id: t.cancelId });
+                  await draw();
+                } catch (e) { await notice('Отмена', e.message); }
+              }, 'danger') : stamp(t.started),
+            ),
           ),
         );
-        body.replaceChildren(...(tasks.length ? tasks : [empty('Нет активных задач')]));
+        body.replaceChildren(
+          ...(tasks.length ? tasks : [empty('Нет активных задач')]),
+          el('p', { text: 'Отменить можно команду или передачу до отправки на устройство.' }),
+          button('Результаты в журнале', () => go('report')),
+        );
         return;
       }
       const online = rows.filter((s) => s.online);
@@ -1059,13 +1074,19 @@
         return;
       }
       if (!['devices', 'sessions'].includes(tab)) return;
-      const source = tab === 'sessions' ? rows.filter((s) => !s.ended) : rows;
+      const source = tab === 'sessions' ? rows.filter((s) => s.online && !s.ended) : rows;
       const groups = {
         all: ['Все', () => true],
         online: ['В сети', (s) => s.online],
         offline: ['Не в сети', (s) => !s.online],
         star: ['Избранные', (s) => fav.has(s.code)],
       };
+      if (tab === 'sessions') {
+        delete groups.online;
+        delete groups.offline;
+        groups.active = ['Доступ разрешён', (s) => s.access === 'active'];
+        groups.pending = ['Ждут ответа', (s) => s.access === 'pending'];
+      }
       const selected = filters.contains(focused) ? focused.dataset.filter : null;
       filters.replaceChildren(
         ...Object.entries(groups).map(([k, [text, fn]]) =>

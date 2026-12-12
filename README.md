@@ -102,7 +102,7 @@ The AI opens a **live view** for you right away: a view-only link to share and a
 
 The Russian console opens on **Устройства**. Search by name, code, operating system or IP. Favorites are local to the current browser. Use the sliders beside a device for appearance and session settings. Global changes under **Настройки** require confirmation. **Завершить сеанс** ends the session. **Забыть** also removes the saved device. Stopping a viewer closes that view only.
 
-**Обзор** summarizes availability. **Сеансы** excludes ended sessions. **Задачи** shows pending operations and their age. **Передачи** tracks the incoming leg at the relay. **Журнал** filters the latest 500 events in the selected period and retains the aggregate report. **Аккаунт** changes the password.
+**Обзор** summarizes availability. **Сеансы** lists online sessions by access state. **Задачи** shows pending operations and their age. Commands and transfers can be cancelled while still queued. Dispatched operations cannot be cancelled from this list. **Передачи** tracks the incoming leg at the relay. **Журнал** filters the latest 500 events in the selected period and retains the aggregate report. **Аккаунт** changes the password.
 
 Saved sessions stay offline after a relay restart until the PC contacts it again; their last-contact time is retained. Legacy records without a measured contact display unknown until the next connection. Closing a kept Helper window preserves the code for a later restart. Direct viewer clicks, pointer movement, wheel, text and shortcuts skip AI focus restoration and screenshot-comparison delays; AI tool calls retain their normal visual checks.
 
